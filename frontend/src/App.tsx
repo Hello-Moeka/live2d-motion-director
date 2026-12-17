@@ -1,0 +1,693 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CURVE_CHANNEL_META } from './constants/labels';
+import { LeftSidebar } from './components/LeftSidebar';
+import { LLMSettingsModal } from './components/LLMSettingsModal';
+import { RightInspector } from './components/RightInspector';
+import { TimelineEditor } from './components/TimelineEditor';
+import { TopBar } from './components/TopBar';
+import { VTSDrawer } from './components/VTSDrawer';
+import { EventSocket, api } from './services/api';
+import type {
+  AudioMode,
+  JobProgress,
+  ParameterBindingCheckItem,
+  PerformanceScript,
+  PlaybackState,
+  PreviewCurves,
+  ProjectMeta,
+  ProjectState,
+  PublicConfig,
+  SelectedTimelineItem,
+  StyleControls,
+  StylePresetInfo,
+  VTSConnectionStatus,
+  VTSDriverMode,
+  VTSModelCapabilities,
+} from './types/api';
+
+const DEFAULT_VTS_STATUS: VTSConnectionStatus = {
+  connected: false,
+  authenticated: false,
+  ws_url: 'ws://127.0.0.1:8001',
+  driver_mode: 'standard',
+  vts_version: '',
+  api_version: '',
+  model_info: null,
+  last_error: null,
+};
+
+const DEFAULT_PLAYBACK: PlaybackState = {
+  state: 'stopped',
+  project_id: null,
+  current_time: 0,
+  duration: 0,
+  is_looping: false,
+  loop_start: 0,
+  loop_end: 0,
+  av_offset_ms: 0,
+  countdown_seconds: 3,
+  countdown_remaining: 0,
+  recording_mode: false,
+  clock_mode: 'browser',
+};
+
+const ALL_CURVE_CHANNELS = CURVE_CHANNEL_META.map((c) => c.key);
+
+export const App: React.FC = () => {
+  const [projects, setProjects] = useState<ProjectMeta[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [project, setProject] = useState<ProjectState | null>(null);
+  const [curves, setCurves] = useState<PreviewCurves | null>(null);
+
+  // 本地编辑器表单态（避免每次按键打断输入）
+  const [scriptText, setScriptText] = useState('');
+  const [mode, setMode] = useState<AudioMode>('speech');
+  const [separateVocals, setSeparateVocals] = useState(false);
+
+  const [config, setConfig] = useState<PublicConfig | null>(null);
+  const [presets, setPresets] = useState<StylePresetInfo[]>([]);
+  const [vtsStatus, setVtsStatus] = useState<VTSConnectionStatus>(DEFAULT_VTS_STATUS);
+  const [vtsCapabilities, setVtsCapabilities] = useState<VTSModelCapabilities | null>(null);
+  const [checklist, setChecklist] = useState<ParameterBindingCheckItem[]>([]);
+  const [playback, setPlayback] = useState<PlaybackState>(DEFAULT_PLAYBACK);
+
+  const [activeJob, setActiveJob] = useState<JobProgress | null>(null);
+  const [selectedItem, setSelectedItem] = useState<SelectedTimelineItem>(null);
+  const [vtsDrawerOpen, setVtsDrawerOpen] = useState(false);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+
+  const [uploading, setUploading] = useState(false);
+  const [directing, setDirecting] = useState<'local' | 'llm' | null>(null);
+  const [recomputing, setRecomputing] = useState(false);
+  const [lastRecomputeMs, setLastRecomputeMs] = useState<number | null>(null);
+  const [audioCacheBust, setAudioCacheBust] = useState(1);
+  const [toast, setToast] = useState<{ kind: 'info' | 'error' | 'ok'; text: string } | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const wsRef = useRef<EventSocket | null>(null);
+  const styleDebounceRef = useRef<number | null>(null);
+  const scriptDebounceRef = useRef<number | null>(null);
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProjectId;
+
+  const showToast = useCallback((text: string, kind: 'info' | 'error' | 'ok' = 'info') => {
+    setToast({ text, kind });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3600);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  const loadCurves = useCallback(async (projectId: string) => {
+    try {
+      const data = await api.getCurves(projectId, ALL_CURVE_CHANNELS, 720);
+      setCurves(data);
+    } catch {
+      setCurves(null);
+    }
+  }, []);
+
+  const loadProject = useCallback(
+    async (projectId: string) => {
+      try {
+        const state = await api.getProject(projectId);
+        setProject(state);
+        setActiveProjectId(projectId);
+        setScriptText(state.meta.script_text);
+        setMode(state.meta.mode);
+        setSeparateVocals(state.meta.separate_vocals);
+        setActiveJob(state.active_job);
+        setSelectedItem(null);
+        setPlayback((prev) => ({
+          ...prev,
+          project_id: projectId,
+          duration: state.analysis?.duration ?? state.script?.duration ?? 0,
+          av_offset_ms: state.meta.audio_offset_ms,
+        }));
+        if (state.has_motion) {
+          await loadCurves(projectId);
+        } else {
+          setCurves(null);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '加载工程失败', 'error');
+      }
+    },
+    [loadCurves, showToast],
+  );
+
+  // 初始化引导加载
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [cfg, presetList, vtsSt, caps, checkList, pb, projList] = await Promise.all([
+          api.getConfig(),
+          api.getPresets(),
+          api.getVtsStatus(),
+          api.getVtsCapabilities(false),
+          api.getBindingChecklist(),
+          api.getPlaybackStatus(),
+          api.listProjects(),
+        ]);
+        setConfig(cfg);
+        setPresets(presetList);
+        setVtsStatus(vtsSt);
+        setVtsCapabilities(caps);
+        setChecklist(checkList);
+        setPlayback(pb);
+        setProjects(projList);
+        if (projList.length > 0) {
+          await loadProject(projList[0].project_id);
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? `后端未连接：${err.message}` : '无法连接后端 API 服务',
+          'error',
+        );
+      }
+    })();
+  }, [loadProject, showToast]);
+
+  // WebSocket 实时事件订阅（任务进度、VTS 状态、30fps 播放游标）
+  useEffect(() => {
+    const socket = new EventSocket((ev) => {
+      if (ev.type === 'hello') {
+        const data = ev.data as {
+          vts_status?: VTSConnectionStatus;
+          playback_state?: PlaybackState;
+        };
+        if (data.vts_status) setVtsStatus(data.vts_status);
+        if (data.playback_state) setPlayback(data.playback_state);
+      } else if (ev.type === 'vts_status') {
+        setVtsStatus(ev.data as unknown as VTSConnectionStatus);
+      } else if (ev.type === 'playback_state') {
+        setPlayback(ev.data as unknown as PlaybackState);
+      } else if (ev.type === 'job_progress') {
+        const job = ev.data as unknown as JobProgress;
+        if (job.project_id === activeProjectIdRef.current) {
+          setActiveJob(job);
+          if (job.status === 'completed' && job.project_id) {
+            void loadProject(job.project_id);
+            showToast(job.message || '音频分析与台本对齐已完成', 'ok');
+          } else if (job.status === 'failed') {
+            showToast(job.error || '音频分析失败', 'error');
+          }
+        }
+      }
+    });
+    socket.connect();
+    wsRef.current = socket;
+    return () => {
+      socket.disconnect();
+      wsRef.current = null;
+    };
+  }, [loadProject, showToast]);
+
+  // 同步 HTML5 <audio> 播放器与后端单调时钟
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !project?.meta.audio_filename) return;
+
+    if (playback.state === 'playing') {
+      if (Math.abs(audio.currentTime - playback.current_time) > 0.14) {
+        audio.currentTime = Math.max(0, playback.current_time);
+      }
+      if (audio.paused) {
+        void audio.play().catch(() => {
+          // 浏览器自动播放策略拦截时忽略
+        });
+      }
+    } else if (playback.state === 'countdown') {
+      if (!audio.paused) audio.pause();
+      audio.currentTime = Math.max(0, playback.current_time);
+    } else if (playback.state === 'paused') {
+      if (!audio.paused) audio.pause();
+    } else {
+      if (!audio.paused) audio.pause();
+      if (Math.abs(audio.currentTime - playback.current_time) > 0.08) {
+        audio.currentTime = Math.max(0, playback.current_time);
+      }
+    }
+  }, [playback.state, playback.current_time, project?.meta.audio_filename]);
+
+  // 工程操作
+  const handleCreateProject = async (name: string, projMode: AudioMode) => {
+    const meta = await api.createProject({ name, mode: projMode });
+    setProjects((prev) => [meta, ...prev]);
+    await loadProject(meta.project_id);
+    showToast(`已创建工程「${meta.name}」`, 'ok');
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    await api.deleteProject(projectId);
+    const nextList = projects.filter((p) => p.project_id !== projectId);
+    setProjects(nextList);
+    if (nextList.length > 0) {
+      await loadProject(nextList[0].project_id);
+    } else {
+      setActiveProjectId(null);
+      setProject(null);
+      setCurves(null);
+    }
+    showToast('已删除工程', 'info');
+  };
+
+  const handleUploadAudio = async (file: File) => {
+    if (!activeProjectId) return;
+    setUploading(true);
+    try {
+      const updated = await api.uploadAudio(activeProjectId, file);
+      setAudioCacheBust((v) => v + 1);
+      setProjects((prev) =>
+        prev.map((p) => (p.project_id === activeProjectId ? updated : p)),
+      );
+      setProject((prev) => (prev ? { ...prev, meta: updated } : prev));
+      showToast(`已上传音频：${updated.audio_filename}`, 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '音频上传失败', 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (!activeProjectId) return;
+    try {
+      const job = await api.analyzeProject(activeProjectId, {
+        mode,
+        separate_vocals: separateVocals,
+        script_text: scriptText,
+      });
+      setActiveJob(job);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '启动分析任务失败', 'error');
+    }
+  };
+
+  const handleDirect = async (dirMode: 'local' | 'llm') => {
+    if (!activeProjectId) return;
+    setDirecting(dirMode);
+    try {
+      const res = await api.directProject(activeProjectId, dirMode);
+      setProject((prev) =>
+        prev
+          ? {
+              ...prev,
+              has_script: true,
+              has_motion: true,
+              script: res.script,
+              motion_summary: res.motion_summary,
+            }
+          : prev,
+      );
+      setLastRecomputeMs(res.recompute_ms);
+      await loadCurves(activeProjectId);
+      if (res.fallback_reason) {
+        showToast(`已降级本地编排：${res.fallback_reason}`, 'info');
+      } else {
+        showToast(
+          `${dirMode === 'llm' ? 'LLM 智能' : '本地'}导演编排完成（${Math.round(res.recompute_ms)}ms）`,
+          'ok',
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导演编排失败', 'error');
+    } finally {
+      setDirecting(null);
+    }
+  };
+
+  // 防抖更新剧本并重算 60fps 轨迹
+  const handleUpdateScript = useCallback(
+    (nextScript: PerformanceScript) => {
+      if (!activeProjectId) return;
+      setProject((prev) => (prev ? { ...prev, script: nextScript } : prev));
+      if (scriptDebounceRef.current !== null) {
+        window.clearTimeout(scriptDebounceRef.current);
+      }
+      const pid = activeProjectId;
+      scriptDebounceRef.current = window.setTimeout(() => {
+        setRecomputing(true);
+        void api
+          .updateScript(pid, nextScript)
+          .then((res) => {
+            setLastRecomputeMs(res.recompute_ms);
+            setProject((prev) =>
+              prev ? { ...prev, script: res.script, motion_summary: res.motion_summary } : prev,
+            );
+            return loadCurves(pid);
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : '剧本重算失败', 'error');
+          })
+          .finally(() => setRecomputing(false));
+      }, 180);
+    },
+    [activeProjectId, loadCurves, showToast],
+  );
+
+  // 防抖更新风格滑块并秒级重算 60fps 轨迹
+  const handleStyleChange = useCallback(
+    (nextStyle: StyleControls) => {
+      if (!activeProjectId) return;
+      setProject((prev) =>
+        prev && prev.script
+          ? { ...prev, script: { ...prev.script, style: nextStyle } }
+          : prev,
+      );
+      if (styleDebounceRef.current !== null) {
+        window.clearTimeout(styleDebounceRef.current);
+      }
+      const pid = activeProjectId;
+      styleDebounceRef.current = window.setTimeout(() => {
+        setRecomputing(true);
+        void api
+          .updateStyle(pid, nextStyle)
+          .then((res) => {
+            setLastRecomputeMs(res.recompute_ms);
+            setProject((prev) =>
+              prev ? { ...prev, script: res.script, motion_summary: res.motion_summary } : prev,
+            );
+            return loadCurves(pid);
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : '轨迹重算失败', 'error');
+          })
+          .finally(() => setRecomputing(false));
+      }, 180);
+    },
+    [activeProjectId, loadCurves, showToast],
+  );
+
+  // 播放、Scrubbing、循环与延迟补偿
+  const handlePlay = async () => {
+    if (!activeProjectId) return;
+    try {
+      if (playback.state === 'paused' && playback.project_id === activeProjectId) {
+        const next = await api.resume();
+        setPlayback(next);
+      } else {
+        const next = await api.play({
+          project_id: activeProjectId,
+          start_time: playback.current_time >= playback.duration - 0.05 ? 0 : playback.current_time,
+          is_looping: playback.is_looping,
+          loop_start: playback.loop_start,
+          loop_end: playback.loop_end,
+          recording_mode: playback.recording_mode,
+          countdown_seconds: playback.recording_mode ? playback.countdown_seconds || 3 : 0,
+          av_offset_ms: playback.av_offset_ms,
+        });
+        setPlayback(next);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '启动播放失败', 'error');
+    }
+  };
+
+  const handlePause = async () => {
+    const next = await api.pause();
+    setPlayback(next);
+  };
+
+  const handleStop = async () => {
+    const next = await api.stop();
+    setPlayback(next);
+  };
+
+  const handleSeek = useCallback(
+    (timeSec: number) => {
+      if (!activeProjectId) return;
+      setPlayback((prev) => ({ ...prev, current_time: timeSec }));
+      if (audioRef.current) {
+        audioRef.current.currentTime = Math.max(0, timeSec);
+      }
+      if (wsRef.current) {
+        wsRef.current.sendSeek(activeProjectId, timeSec);
+      } else {
+        void api.seek(activeProjectId, timeSec, true);
+      }
+    },
+    [activeProjectId],
+  );
+
+  const handleToggleLoop = async () => {
+    const dur = project?.analysis?.duration ?? playback.duration;
+    const next = await api.updatePlaybackSettings({
+      is_looping: !playback.is_looping,
+      loop_start: playback.loop_start,
+      loop_end: playback.loop_end > playback.loop_start ? playback.loop_end : dur,
+    });
+    setPlayback(next);
+  };
+
+  const handleUpdateLoop = async (loopStart: number, loopEnd: number, enableLoop = true) => {
+    const next = await api.updatePlaybackSettings({
+      is_looping: enableLoop,
+      loop_start: Number(loopStart.toFixed(2)),
+      loop_end: Number(loopEnd.toFixed(2)),
+    });
+    setPlayback(next);
+  };
+
+  const handleToggleRecordingMode = async () => {
+    const next = await api.updatePlaybackSettings({
+      recording_mode: !playback.recording_mode,
+      countdown_seconds: playback.countdown_seconds || 3,
+    });
+    setPlayback(next);
+  };
+
+  const handleChangeAvOffset = async (offsetMs: number) => {
+    const clamped = Math.max(-2000, Math.min(2000, offsetMs));
+    setPlayback((prev) => ({ ...prev, av_offset_ms: clamped }));
+    await api.updatePlaybackSettings({ av_offset_ms: clamped });
+  };
+
+  // VTS 控制
+  const handleConnectVts = async (wsUrl: string) => {
+    const st = await api.connectVts(wsUrl);
+    setVtsStatus(st);
+    const [caps, cl] = await Promise.all([
+      api.getVtsCapabilities(false),
+      api.getBindingChecklist(),
+    ]);
+    setVtsCapabilities(caps);
+    setChecklist(cl);
+    if (st.connected) {
+      showToast(`已连接 VTS（${st.model_info?.model_name || wsUrl}）`, 'ok');
+    } else if (st.last_error) {
+      showToast(st.last_error, 'error');
+    }
+  };
+
+  const handleDisconnectVts = async () => {
+    const st = await api.disconnectVts();
+    setVtsStatus(st);
+    showToast('已断开 VTS 连接', 'info');
+  };
+
+  const handleRefreshCapabilities = async () => {
+    const [caps, cl] = await Promise.all([
+      api.getVtsCapabilities(true),
+      api.getBindingChecklist(),
+    ]);
+    setVtsCapabilities(caps);
+    setChecklist(cl);
+    showToast('已刷新模型参数与表情列表', 'ok');
+  };
+
+  const handleSwitchVtsMode = async (driverMode: VTSDriverMode) => {
+    const st = await api.setVtsMode(driverMode);
+    setVtsStatus(st);
+    showToast(
+      `已切换至${driverMode === 'enhanced' ? '独立九轴 / VBridger 增强模式' : '标准兼容模式'}`,
+      'ok',
+    );
+  };
+
+  const handleRegisterParams = async () => {
+    const res = await api.registerEnhancedParams();
+    setChecklist(res.checklist);
+    showToast(
+      res.connected
+        ? `自定义参数注册完成：${res.registered_count}/${res.total_count} 项已就绪`
+        : '当前未连接 VTS，请先连接后再执行一键注册',
+      res.connected ? 'ok' : 'info',
+    );
+  };
+
+  const handleTestPulse = async (
+    pulse: 'nod' | 'blink' | 'lipsync' | 'smile' | 'body_sway',
+  ) => {
+    const res = await api.sendTestPulse(pulse, 1.2);
+    showToast(res.message, res.sent_to_vts ? 'ok' : 'info');
+  };
+
+  const handleToggleExpression = async (file: string, active: boolean) => {
+    await api.triggerExpression(file, active, 0.25);
+    const caps = await api.getVtsCapabilities(true);
+    setVtsCapabilities(caps);
+  };
+
+  const handleTriggerHotkey = async (hotkeyId: string) => {
+    await api.triggerHotkey(hotkeyId);
+    showToast('已触发模型热键', 'ok');
+  };
+
+  const handleSaveConfig = async (payload: Record<string, unknown>) => {
+    const updated = await api.updateConfig(payload);
+    setConfig(updated);
+    showToast('系统配置已保存', 'ok');
+  };
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-studio-bg text-slate-100">
+      {/* 隐藏 HTML5 同步音频源 */}
+      {activeProjectId && project?.meta.audio_filename && (
+        <audio
+          ref={audioRef}
+          src={api.getAudioUrl(activeProjectId, audioCacheBust)}
+          preload="auto"
+          className="hidden"
+        />
+      )}
+
+      {/* 顶部顶栏 */}
+      <TopBar
+        projects={projects}
+        activeProjectId={activeProjectId}
+        onSelectProject={(id) => void loadProject(id)}
+        onCreateProject={handleCreateProject}
+        onDeleteProject={handleDeleteProject}
+        vtsStatus={vtsStatus}
+        onOpenVtsDrawer={() => setVtsDrawerOpen(true)}
+        config={config}
+        onOpenLlmModal={() => setLlmModalOpen(true)}
+        playback={playback}
+        canPlay={Boolean(project?.has_motion)}
+        onPlay={() => void handlePlay()}
+        onPause={() => void handlePause()}
+        onStop={() => void handleStop()}
+        onToggleLoop={() => void handleToggleLoop()}
+        onToggleRecordingMode={() => void handleToggleRecordingMode()}
+        onChangeAvOffset={(ms) => void handleChangeAvOffset(ms)}
+      />
+
+      {/* 三栏主工作区 */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        <LeftSidebar
+          project={project}
+          scriptText={scriptText}
+          onChangeScriptText={setScriptText}
+          mode={mode}
+          onChangeMode={(m) => {
+            setMode(m);
+            if (activeProjectId) {
+              void api.updateProject(activeProjectId, { mode: m });
+            }
+          }}
+          separateVocals={separateVocals}
+          onChangeSeparateVocals={(v) => {
+            setSeparateVocals(v);
+            if (activeProjectId) {
+              void api.updateProject(activeProjectId, { separate_vocals: v });
+            }
+          }}
+          onUploadAudio={handleUploadAudio}
+          uploading={uploading}
+          onAnalyze={handleAnalyze}
+          activeJob={activeJob}
+          onDirect={handleDirect}
+          directing={directing}
+          llmReady={Boolean(config?.llm_enabled && config?.llm_api_key_configured)}
+        />
+
+        <TimelineEditor
+          analysis={project?.analysis ?? null}
+          script={project?.script ?? null}
+          curves={curves}
+          capabilities={vtsCapabilities}
+          playback={playback}
+          selectedItem={selectedItem}
+          onSelectItem={setSelectedItem}
+          onUpdateScript={handleUpdateScript}
+          onSeek={handleSeek}
+          onUpdateLoop={(s, e, en) => void handleUpdateLoop(s, e, en)}
+        />
+
+        <RightInspector
+          script={project?.script ?? null}
+          presets={presets}
+          capabilities={vtsCapabilities}
+          selectedItem={selectedItem}
+          onClearSelection={() => setSelectedItem(null)}
+          onUpdateScript={handleUpdateScript}
+          onStyleChange={handleStyleChange}
+          recomputing={recomputing}
+          lastRecomputeMs={lastRecomputeMs}
+        />
+      </div>
+
+      {/* 3 秒录制预备拍倒计时醒目浮层 */}
+      {playback.state === 'countdown' && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-black/35 backdrop-blur-[2px]">
+          <div className="flex flex-col items-center rounded-2xl border border-rose-500/60 bg-[#0d111a]/95 px-10 py-6 shadow-2xl">
+            <div className="text-xs font-semibold uppercase tracking-widest text-rose-300">
+              录制预备拍 · 请启动 OBS 录屏
+            </div>
+            <div className="mt-2 font-mono text-6xl font-bold text-white tabular-nums">
+              {Math.ceil(playback.countdown_remaining)}
+            </div>
+            <div className="mt-2 text-[11px] text-studio-muted">
+              模型正在保持自然呼吸待机，倒计时归零后自动进入 60fps 同步表演
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VTS 双模式驱动向导抽屉 */}
+      <VTSDrawer
+        open={vtsDrawerOpen}
+        onClose={() => setVtsDrawerOpen(false)}
+        status={vtsStatus}
+        capabilities={vtsCapabilities}
+        checklist={checklist}
+        onConnect={handleConnectVts}
+        onDisconnect={handleDisconnectVts}
+        onRefreshCapabilities={handleRefreshCapabilities}
+        onSwitchMode={handleSwitchVtsMode}
+        onRegisterParams={handleRegisterParams}
+        onTestPulse={handleTestPulse}
+        onToggleExpression={handleToggleExpression}
+        onTriggerHotkey={handleTriggerHotkey}
+      />
+
+      {/* LLM 智能导演设置弹窗 */}
+      <LLMSettingsModal
+        open={llmModalOpen}
+        config={config}
+        onClose={() => setLlmModalOpen(false)}
+        onSave={handleSaveConfig}
+      />
+
+      {/* 右下角轻提示 Toast */}
+      {toast && (
+        <div
+          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-lg border px-3.5 py-2 text-xs shadow-xl backdrop-blur ${
+            toast.kind === 'error'
+              ? 'border-rose-500/60 bg-rose-950/90 text-rose-100'
+              : toast.kind === 'ok'
+                ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-100'
+                : 'border-sky-500/50 bg-slate-900/95 text-sky-100'
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;

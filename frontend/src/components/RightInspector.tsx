@@ -1,0 +1,786 @@
+import React from 'react';
+import {
+  Dices,
+  Sliders,
+  Sparkles,
+  Trash2,
+  Wand2,
+} from 'lucide-react';
+import {
+  EMOTION_META,
+  GAZE_LABELS,
+  GESTURE_LABELS,
+} from '../constants/labels';
+import type {
+  EmotionLabel,
+  GazeTarget,
+  GestureIntent,
+  PerformanceScript,
+  SelectedTimelineItem,
+  StyleControls,
+  StylePresetInfo,
+  VTSModelCapabilities,
+} from '../types/api';
+
+interface RightInspectorProps {
+  script: PerformanceScript | null;
+  presets: StylePresetInfo[];
+  capabilities: VTSModelCapabilities | null;
+  selectedItem: SelectedTimelineItem;
+  onClearSelection: () => void;
+  onUpdateScript: (next: PerformanceScript) => void;
+  onStyleChange: (nextStyle: StyleControls) => void;
+  recomputing: boolean;
+  lastRecomputeMs: number | null;
+}
+
+const STYLE_SLIDERS: Array<{
+  key: keyof Pick<
+    StyleControls,
+    | 'amplitude'
+    | 'energy'
+    | 'groove'
+    | 'blink_rate'
+    | 'gaze_activity'
+    | 'lipsync_gain'
+    | 'smoothing'
+    | 'randomness'
+  >;
+  label: string;
+  hint: string;
+  min: number;
+  max: number;
+  step: number;
+  format: (v: number) => string;
+  highlight?: boolean;
+}> = [
+  {
+    key: 'amplitude',
+    label: '九轴幅度',
+    hint: '整体头身旋转与空间位移尺度',
+    min: 0,
+    max: 2,
+    step: 0.05,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'energy',
+    label: '活力能量',
+    hint: '面部微笑张力与挑眉表现力',
+    min: 0,
+    max: 1.5,
+    step: 0.05,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'groove',
+    label: '节拍律动感',
+    hint: '唱歌 8 字/钟摆律动与呼吸起伏',
+    min: 0,
+    max: 2,
+    step: 0.05,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'blink_rate',
+    label: '眨眼频率',
+    hint: '对数正态自然眨眼与连眨密度',
+    min: 0.2,
+    max: 2.5,
+    step: 0.05,
+    format: (v) => `${v.toFixed(2)}x`,
+  },
+  {
+    key: 'gaze_activity',
+    label: '眼神活跃度',
+    hint: '微扫视频率与视线转移幅度',
+    min: 0,
+    max: 2,
+    step: 0.05,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'lipsync_gain',
+    label: '口型灵敏度',
+    hint: '音素共振峰开合与 VBridger 增益',
+    min: 0,
+    max: 2,
+    step: 0.05,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'smoothing',
+    label: '弹簧平滑度',
+    hint: '二阶动力学阻尼柔和程度',
+    min: 0,
+    max: 1,
+    step: 0.02,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'randomness',
+    label: '真人随机感（不确定性）',
+    hint: 'OU 基准漂移、微动作习惯、左右非对称与临场起伏',
+    min: 0,
+    max: 1,
+    step: 0.02,
+    format: (v) => `${Math.round(v * 100)}%`,
+    highlight: true,
+  },
+];
+
+export const RightInspector: React.FC<RightInspectorProps> = ({
+  script,
+  presets,
+  capabilities,
+  selectedItem,
+  onClearSelection,
+  onUpdateScript,
+  onStyleChange,
+  recomputing,
+  lastRecomputeMs,
+}) => {
+  const style = script?.style ?? null;
+
+  const renderEventEditor = () => {
+    if (!script || !selectedItem) return null;
+
+    if (selectedItem.kind === 'emotion') {
+      const span = script.emotions.find((e) => e.id === selectedItem.id);
+      if (!span) return null;
+      const update = (patch: Partial<typeof span>) => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          emotions: script.emotions.map((item) =>
+            item.id === span.id ? { ...item, ...patch } : item,
+          ),
+        });
+      };
+      const remove = () => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          emotions: script.emotions.filter((item) => item.id !== span.id),
+        });
+        onClearSelection();
+      };
+
+      return (
+        <div className="rounded-xl border border-sky-400/40 bg-[#0d1422] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-sky-200">编辑情绪区间</span>
+            <button
+              type="button"
+              onClick={remove}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3 w-3" /> 删除
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <label>
+              <span className="text-studio-muted">开始 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={0}
+                max={span.end}
+                value={Number(span.start.toFixed(2))}
+                onChange={(e) => update({ start: Math.max(0, Number(e.target.value) || 0) })}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+            <label>
+              <span className="text-studio-muted">结束 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={span.start}
+                max={script.duration}
+                value={Number(span.end.toFixed(2))}
+                onChange={(e) =>
+                  update({ end: Math.max(span.start + 0.05, Number(e.target.value) || span.end) })
+                }
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+          </div>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">情绪类型</span>
+            <select
+              value={span.emotion}
+              onChange={(e) => update({ emotion: e.target.value as EmotionLabel })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
+            >
+              {(Object.keys(EMOTION_META) as EmotionLabel[]).map((key) => (
+                <option key={key} value={key}>
+                  {EMOTION_META[key].label} ({key})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-[11px]">
+            <div className="flex justify-between text-studio-muted">
+              <span>情绪强度</span>
+              <span className="font-mono text-sky-300">{Math.round(span.intensity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={span.intensity}
+              onChange={(e) => update({ intensity: Number(e.target.value) })}
+              className="studio-slider mt-1 w-full"
+            />
+          </label>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">导演备注</span>
+            <input
+              type="text"
+              value={span.reason}
+              onChange={(e) => update({ reason: e.target.value })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 text-slate-100"
+            />
+          </label>
+        </div>
+      );
+    }
+
+    if (selectedItem.kind === 'gesture') {
+      const ev = script.gestures.find((g) => g.id === selectedItem.id);
+      if (!ev) return null;
+      const update = (patch: Partial<typeof ev>) => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          gestures: script.gestures.map((item) =>
+            item.id === ev.id ? { ...item, ...patch } : item,
+          ),
+        });
+      };
+      const remove = () => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          gestures: script.gestures.filter((item) => item.id !== ev.id),
+        });
+        onClearSelection();
+      };
+
+      return (
+        <div className="rounded-xl border border-violet-400/40 bg-[#121024] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-violet-200">编辑动作意图事件</span>
+            <button
+              type="button"
+              onClick={remove}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3 w-3" /> 删除
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <label>
+              <span className="text-studio-muted">开始 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={0}
+                value={Number(ev.start.toFixed(2))}
+                onChange={(e) => update({ start: Math.max(0, Number(e.target.value) || 0) })}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+            <label>
+              <span className="text-studio-muted">结束 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={ev.start}
+                value={Number(ev.end.toFixed(2))}
+                onChange={(e) =>
+                  update({ end: Math.max(ev.start + 0.05, Number(e.target.value) || ev.end) })
+                }
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+          </div>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">动作语义意图</span>
+            <select
+              value={ev.intent}
+              onChange={(e) => update({ intent: e.target.value as GestureIntent })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
+            >
+              {(Object.keys(GESTURE_LABELS) as GestureIntent[]).map((key) => (
+                <option key={key} value={key}>
+                  {GESTURE_LABELS[key]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-[11px]">
+            <div className="flex justify-between text-studio-muted">
+              <span>动作幅度</span>
+              <span className="font-mono text-violet-300">{Math.round(ev.intensity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={ev.intensity}
+              onChange={(e) => update({ intensity: Number(e.target.value) })}
+              className="studio-slider mt-1 w-full"
+            />
+          </label>
+          <label className="block text-[11px]">
+            <div className="flex justify-between text-studio-muted">
+              <span>方向偏好（左 -1 ~ +1 右）</span>
+              <span className="font-mono text-violet-300">{ev.direction.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min={-1}
+              max={1}
+              step={0.1}
+              value={ev.direction}
+              onChange={(e) => update({ direction: Number(e.target.value) })}
+              className="studio-slider mt-1 w-full"
+            />
+          </label>
+        </div>
+      );
+    }
+
+    if (selectedItem.kind === 'gaze') {
+      const ev = script.gaze.find((g) => g.id === selectedItem.id);
+      if (!ev) return null;
+      const update = (patch: Partial<typeof ev>) => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          gaze: script.gaze.map((item) => (item.id === ev.id ? { ...item, ...patch } : item)),
+        });
+      };
+      const remove = () => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          gaze: script.gaze.filter((item) => item.id !== ev.id),
+        });
+        onClearSelection();
+      };
+
+      return (
+        <div className="rounded-xl border border-cyan-400/40 bg-[#0b1822] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-cyan-200">编辑视线焦点事件</span>
+            <button
+              type="button"
+              onClick={remove}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3 w-3" /> 删除
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <label>
+              <span className="text-studio-muted">开始 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={0}
+                value={Number(ev.start.toFixed(2))}
+                onChange={(e) => update({ start: Math.max(0, Number(e.target.value) || 0) })}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+            <label>
+              <span className="text-studio-muted">结束 (s)</span>
+              <input
+                type="number"
+                step={0.05}
+                min={ev.start}
+                value={Number(ev.end.toFixed(2))}
+                onChange={(e) =>
+                  update({ end: Math.max(ev.start + 0.05, Number(e.target.value) || ev.end) })
+                }
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            </label>
+          </div>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">视线目标方位</span>
+            <select
+              value={ev.target}
+              onChange={(e) => update({ target: e.target.value as GazeTarget })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
+            >
+              {(Object.keys(GAZE_LABELS) as GazeTarget[]).map((key) => (
+                <option key={key} value={key}>
+                  {GAZE_LABELS[key]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-[11px]">
+            <div className="flex justify-between text-studio-muted">
+              <span>凝视强度</span>
+              <span className="font-mono text-cyan-300">{Math.round(ev.strength * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={ev.strength}
+              onChange={(e) => update({ strength: Number(e.target.value) })}
+              className="studio-slider mt-1 w-full"
+            />
+          </label>
+        </div>
+      );
+    }
+
+    if (selectedItem.kind === 'expression') {
+      const ev = script.expressions.find((ex) => ex.id === selectedItem.id);
+      if (!ev) return null;
+      const availableExprs = capabilities?.expressions ?? [];
+      const update = (patch: Partial<typeof ev>) => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          expressions: script.expressions.map((item) =>
+            item.id === ev.id ? { ...item, ...patch } : item,
+          ),
+        });
+      };
+      const remove = () => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          expressions: script.expressions.filter((item) => item.id !== ev.id),
+        });
+        onClearSelection();
+      };
+
+      return (
+        <div className="rounded-xl border border-amber-400/45 bg-[#1c160b] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-amber-200">编辑 VTS 表情事件</span>
+            <button
+              type="button"
+              onClick={remove}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3 w-3" /> 删除
+            </button>
+          </div>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">触发时刻 (s)</span>
+            <input
+              type="number"
+              step={0.05}
+              min={0}
+              max={script.duration}
+              value={Number(ev.time.toFixed(2))}
+              onChange={(e) => update({ time: Math.max(0, Number(e.target.value) || 0) })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+            />
+          </label>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">模型 `.exp3.json` 表情</span>
+            {availableExprs.length > 0 ? (
+              <select
+                value={ev.expression}
+                onChange={(e) => update({ expression: e.target.value })}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
+              >
+                {!availableExprs.some((x) => x.file === ev.expression) && (
+                  <option value={ev.expression}>{ev.expression}</option>
+                )}
+                {availableExprs.map((x) => (
+                  <option key={x.file} value={x.file}>
+                    {x.name ? `${x.name} (${x.file})` : x.file}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={ev.expression}
+                onChange={(e) => update({ expression: e.target.value })}
+                placeholder="例如 smile.exp3.json"
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            )}
+          </label>
+          <div className="flex items-center justify-between text-[11px]">
+            <label className="flex items-center gap-2 cursor-pointer text-slate-200">
+              <input
+                type="checkbox"
+                checked={ev.active}
+                onChange={(e) => update({ active: e.target.checked })}
+                className="accent-amber-400"
+              />
+              <span>{ev.active ? '激活淡入表情' : '关闭淡出表情'}</span>
+            </label>
+            <div className="flex items-center gap-1">
+              <span className="text-studio-muted">Fade</span>
+              <input
+                type="number"
+                step={0.05}
+                min={0}
+                max={2}
+                value={ev.fade_time}
+                onChange={(e) => update({ fade_time: Math.max(0, Number(e.target.value) || 0) })}
+                className="w-14 rounded border border-studio-border bg-[#090d15] px-1.5 py-0.5 font-mono text-right text-slate-100"
+              />
+              <span className="text-studio-muted">s</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (selectedItem.kind === 'hotkey') {
+      const ev = script.hotkeys.find((hk) => hk.id === selectedItem.id);
+      if (!ev) return null;
+      const availableHotkeys = capabilities?.hotkeys ?? [];
+      const update = (patch: Partial<typeof ev>) => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          hotkeys: script.hotkeys.map((item) =>
+            item.id === ev.id ? { ...item, ...patch } : item,
+          ),
+        });
+      };
+      const remove = () => {
+        onUpdateScript({
+          ...script,
+          source: 'manual',
+          hotkeys: script.hotkeys.filter((item) => item.id !== ev.id),
+        });
+        onClearSelection();
+      };
+
+      return (
+        <div className="rounded-xl border border-fuchsia-400/45 bg-[#1b1024] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-fuchsia-200">编辑 VTS 热键事件</span>
+            <button
+              type="button"
+              onClick={remove}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3 w-3" /> 删除
+            </button>
+          </div>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">触发时刻 (s)</span>
+            <input
+              type="number"
+              step={0.05}
+              min={0}
+              max={script.duration}
+              value={Number(ev.time.toFixed(2))}
+              onChange={(e) => update({ time: Math.max(0, Number(e.target.value) || 0) })}
+              className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+            />
+          </label>
+          <label className="block text-[11px]">
+            <span className="text-studio-muted">VTS 热键</span>
+            {availableHotkeys.length > 0 ? (
+              <select
+                value={ev.hotkey_id}
+                onChange={(e) => {
+                  const found = availableHotkeys.find((x) => x.hotkey_id === e.target.value);
+                  update({ hotkey_id: e.target.value, label: found?.name || e.target.value });
+                }}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
+              >
+                {availableHotkeys.map((hk) => (
+                  <option key={hk.hotkey_id} value={hk.hotkey_id}>
+                    {hk.name || hk.hotkey_id}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={ev.hotkey_id}
+                onChange={(e) => update({ hotkey_id: e.target.value })}
+                className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 font-mono text-slate-100"
+              />
+            )}
+          </label>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <aside className="flex w-[320px] shrink-0 flex-col border-l border-studio-border bg-studio-panel overflow-y-auto">
+      <div className="flex items-center justify-between border-b border-studio-border px-3.5 py-2.5">
+        <div className="flex items-center gap-1.5">
+          <Sliders className="h-3.5 w-3.5 text-sky-300" />
+          <span className="text-xs font-semibold text-slate-200">表演风格与动力学微调</span>
+        </div>
+        {recomputing ? (
+          <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300 animate-pulse">
+            重算 60fps...
+          </span>
+        ) : lastRecomputeMs !== null ? (
+          <span className="font-mono text-[10px] text-emerald-300">
+            {Math.round(lastRecomputeMs)}ms
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex-1 space-y-4 p-3.5">
+        {/* 选中时间轴事件属性编辑器 */}
+        {renderEventEditor()}
+
+        {!style ? (
+          <div className="rounded-xl border border-dashed border-studio-border p-6 text-center text-xs text-studio-muted">
+            <Wand2 className="mx-auto mb-2 h-6 w-6 opacity-40" />
+            完成音频分析后即可在此切换 4 套仿生风格预设并实时调优动力学滑块。
+          </div>
+        ) : (
+          <>
+            {/* 4 套风格预设卡片 */}
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-300">表演风格预设</span>
+                <span className="text-[10px] text-studio-muted">点击一键应用并重算</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {presets.map((preset) => {
+                  const active = style.preset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        onStyleChange({
+                          ...preset.style,
+                          seed: style.seed,
+                        })
+                      }
+                      className={`group relative overflow-hidden rounded-lg border p-2.5 text-left transition ${
+                        active
+                          ? 'border-sky-400/70 bg-studio-elevated shadow-sm'
+                          : 'border-studio-border bg-[#0c1019] hover:border-slate-500'
+                      }`}
+                    >
+                      <span
+                        className="absolute inset-x-0 top-0 h-0.5"
+                        style={{ backgroundColor: preset.accent_color }}
+                      />
+                      <div className="text-xs font-semibold text-slate-100">{preset.name}</div>
+                      <div className="mt-0.5 text-[10px] text-studio-muted leading-tight">
+                        {preset.subtitle}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 细粒度物理与仿生滑块 */}
+            <div className="space-y-3 rounded-xl border border-studio-border bg-[#0c1019] p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                <span>去人机感物理参数微调</span>
+              </div>
+
+              {STYLE_SLIDERS.map((s) => {
+                const val = Number(style[s.key] ?? 0.5);
+                return (
+                  <div
+                    key={s.key}
+                    className={`space-y-1 ${
+                      s.highlight
+                        ? 'rounded-lg border border-fuchsia-500/35 bg-fuchsia-500/8 p-2 -mx-1'
+                        : ''
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span
+                        className={s.highlight ? 'font-semibold text-fuchsia-200' : 'text-slate-200'}
+                      >
+                        {s.label}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-sky-300">
+                        {s.format(val)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={val}
+                      onChange={(e) =>
+                        onStyleChange({
+                          ...style,
+                          [s.key]: Number(e.target.value),
+                        })
+                      }
+                      className="studio-slider w-full"
+                    />
+                    <div className="text-[10px] text-studio-muted leading-tight">{s.hint}</div>
+                  </div>
+                );
+              })}
+
+              {/* 随机种子与“换一条演绎（随机种子）”按钮 */}
+              <div className="border-t border-studio-border pt-3 space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-slate-200">演绎随机种子 (Take Seed)</span>
+                  <span className="text-[10px] text-studio-muted">同种子 100% 可复现</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    max={999999}
+                    value={style.seed}
+                    onChange={(e) =>
+                      onStyleChange({
+                        ...style,
+                        seed: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                      })
+                    }
+                    className="w-24 rounded-lg border border-studio-border bg-[#090d15] px-2.5 py-1.5 font-mono text-xs text-sky-300 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextSeed = Math.floor(Math.random() * 900000) + 100;
+                      onStyleChange({
+                        ...style,
+                        seed: nextSeed,
+                      });
+                    }}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/15 px-2.5 py-1.5 text-xs font-medium text-fuchsia-100 hover:bg-fuchsia-500/25 transition"
+                    title="像真人重录多条 Take 一样切换随机种子，生成新的微动作与基准漂移变体"
+                  >
+                    <Dices className="h-3.5 w-3.5" />
+                    <span>换一条演绎（随机种子）</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+};
