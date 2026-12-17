@@ -877,3 +877,34 @@ async def test_llm_director_test_connection_success_and_error_cases() -> None:
     assert "收到 0 字符" in res_timeout["error"]
 
 
+def test_build_director_messages_supports_seven_presets_and_high_priority_instruction() -> None:
+    analysis = _make_singing_analysis()
+    caps = _make_capabilities()
+
+    expected_presets = (
+        "natural_cover_singing",
+        "idol_fresh_singing",
+        "energetic_singing",
+        "ballad_singing",
+        "cool_stage_singing",
+        "natural_speech",
+        "passionate_speech",
+    )
+
+    msgs_plain = build_director_messages(analysis, capabilities=caps, user_instruction="")
+    sys_plain = msgs_plain[0]["content"]
+    for preset_name in expected_presets:
+        assert preset_name in sys_plain
+    assert "高优先级用户导演要求" not in sys_plain
+
+    instruction = "高冷御姐人设，克制少笑，副歌多侧颜与慵懒律动"
+    msgs_with_note = build_director_messages(analysis, capabilities=caps, user_instruction=instruction)
+    sys_note = msgs_with_note[0]["content"]
+    user_note = msgs_with_note[1]["content"]
+    assert "高优先级用户导演要求" in sys_note
+    assert instruction in sys_note
+    assert "高优先级导演附加要求" in user_note
+    assert instruction in user_note
+
+
+

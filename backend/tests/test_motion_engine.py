@@ -8,6 +8,7 @@ import numpy as np
 
 from live2d_director.motion import (
     PRESETS,
+    SINGING_MOTIF_NAMES,
     MotionSynthesizer,
     list_presets,
 )
@@ -233,28 +234,38 @@ class TestMotionSynthesizer:
         chorus_amp = float(np.std(sing_bz[252:470]))
         assert chorus_amp > verse_amp * 1.25
 
-        # 3. 唱歌间奏（8.2-11.8s，无人声静音）仍保持活跃沉浸摇摆，绝不呆站
+        # 3. 唱歌间奏（8.2-11.8s，无人声静音）仍保持舒适区沉浸摇摆/侧颜律动，绝不呆站
+        sing_hx = np.array([f.head_x for f in sing_track.frames])
+        sing_hz = np.array([f.head_z for f in sing_track.frames])
         inst_amp = float(np.std(sing_bz[492:708]))
-        assert inst_amp > 0.14
+        inst_motion = float(np.std(sing_hx[492:708]) + np.std(sing_hz[492:708]) + inst_amp)
+        assert inst_amp > 0.03
+        assert inst_motion > 0.10
 
-        # 4. 唱歌高音段（4.5-7.5s, f0_norm=0.88 > 0.72）比主歌（0.5-3.5s）明显仰头、拉近 Z 并挑眉
-        assert float(np.mean(sing_hy[270:450])) > float(np.mean(sing_hy[30:210])) + 0.12
-        assert float(np.mean(sing_pz[270:450])) > float(np.mean(sing_pz[30:210])) + 0.10
-        assert float(np.mean(sing_brows[270:450])) > float(np.mean(sing_brows[30:210])) + 0.08
+        # 4. 唱歌高音段（4.5-7.5s, f0_norm=0.88 > 0.72）比主歌（0.5-3.5s）自然仰头、拉近 Z 并挑眉
+        assert float(np.mean(sing_hy[270:450])) > float(np.mean(sing_hy[30:210])) + 0.05
+        assert float(np.mean(sing_pz[270:450])) > float(np.mean(sing_pz[30:210])) + 0.04
+        assert float(np.mean(sing_brows[270:450])) > float(np.mean(sing_brows[30:210])) + 0.05
 
         # 5. 演说模式重音点头：在重音峰（t≈0.95s, 3.35s）附近头部 pitch 出现明显向下点头波谷
         speech_hy = np.array([f.head_y for f in speech_track.frames])
         assert float(np.min(speech_hy[50:80])) < -0.10
 
     def test_all_presets_seed_reproducibility_and_micro_expressions(self) -> None:
-        """4 套预设全部可用，同 seed 完全可复现，微表情与事件透传准确。"""
-        assert len(list_presets()) == 4
+        """7 套预设（5 唱歌 + 2 演说）全部可用且睁眼不超 0.90，同 seed 完全可复现，微表情与事件透传准确。"""
+        all_presets = list_presets()
+        assert len(all_presets) == 7
         assert set(PRESETS.keys()) == {
+            "natural_cover_singing",
+            "idol_fresh_singing",
             "energetic_singing",
             "ballad_singing",
+            "cool_stage_singing",
             "natural_speech",
             "passionate_speech",
         }
+        assert sum(1 for p in all_presets if p.recommended_mode == "singing") == 5
+        assert sum(1 for p in all_presets if p.recommended_mode == "speech") == 2
 
         analysis = _build_speech_analysis(duration=6.0)
         script = PerformanceScript(
@@ -303,12 +314,21 @@ class TestMotionSynthesizer:
         assert len(t1.hotkey_events) == 1
         assert t1.hotkey_events[0].hotkey_id == "hk_wave"
 
-        # 全部 4 套预设均可正常合成
+        # 全部 7 套预设均可正常合成，且任意情绪下睁眼上限均严格 <= 0.90 防瞪眼
+        surprise_script = script.model_copy(
+            update={
+                "emotions": [
+                    EmotionSpan(start=0.0, end=6.0, emotion=EmotionLabel.SURPRISED, intensity=1.0),
+                ]
+            }
+        )
         for preset_name in PRESETS:
-            s_p = script.model_copy(update={"style": StyleControls(preset=preset_name, seed=42)})
+            s_p = surprise_script.model_copy(update={"style": StyleControls(preset=preset_name, seed=42)})
             tr = synth.synthesize(analysis, s_p)
             assert tr.num_frames == 360
             assert tr.preset == preset_name
+            assert max(f.eye_open_left for f in tr.frames) <= 0.90
+            assert max(f.eye_open_right for f in tr.frames) <= 0.90
 
     def test_60s_audio_exact_frame_count_schema_validity_and_speed(self) -> None:
         """1 分钟（60.0s）完整合成帧数严格等于 3600、全量通过 Pydantic 校验且耗时 < 0.5 秒。"""
@@ -427,12 +447,13 @@ class TestMotionSynthesizer:
 
         # 选取双眼睁开稳态帧（避开眨眼瞬时异步）验证动态左右眼睑微差显著增大
         eye_asym_r0 = float(
-            np.mean([abs(f.eye_open_left - f.eye_open_right) for f in tr_r0.frames if f.eye_open_left > 0.75])
+            np.mean([abs(f.eye_open_left - f.eye_open_right) for f in tr_r0.frames if f.eye_open_left > 0.65])
         )
         eye_asym_r8 = float(
-            np.mean([abs(f.eye_open_left - f.eye_open_right) for f in tr_r8_a.frames if f.eye_open_left > 0.75])
+            np.mean([abs(f.eye_open_left - f.eye_open_right) for f in tr_r8_a.frames if f.eye_open_left > 0.65])
         )
-        assert eye_asym_r8 > eye_asym_r0 + 0.01
+        assert eye_asym_r8 > eye_asym_r0 * 5.0
+        assert eye_asym_r8 > 0.008
 
         # 4. 严禁 >4Hz 高频抽搐毛刺：检查头身主轴频谱 >4Hz 能量占比极低
         freqs = np.fft.rfftfreq(len(hx_a), d=1.0 / 60.0)
@@ -472,3 +493,63 @@ class TestMotionSynthesizer:
         sil_hx = np.array([f.head_x for f in sil_track.frames])
         assert float(np.std(sil_hx)) > 0.02
         assert float(np.max(np.abs(np.diff(sil_hx)))) < 0.025
+
+    def test_singing_phrase_motifs_and_restrained_vup_amplitude(self) -> None:
+        """唱歌模式应通过乐句级状态机在多语汇间自然切换，且 energetic_singing 幅度克制在真实面捕舒适区。"""
+        duration = 32.0
+        analysis = _build_singing_analysis(duration=duration, bpm=120.0)
+        synth = MotionSynthesizer()
+
+        energetic_script = PerformanceScript(
+            mode=AudioMode.SINGING,
+            duration=duration,
+            style=StyleControls(preset="energetic_singing", seed=42),
+        )
+        cover_script = PerformanceScript(
+            mode=AudioMode.SINGING,
+            duration=duration,
+            style=StyleControls(preset="natural_cover_singing", seed=42),
+        )
+        cool_script = PerformanceScript(
+            mode=AudioMode.SINGING,
+            duration=duration,
+            style=StyleControls(preset="cool_stage_singing", seed=42),
+        )
+
+        tr_energetic = synth.synthesize(analysis, energetic_script)
+        assert synth.last_diagnostics is not None
+        timeline = synth.last_diagnostics.kinematics.motif_timeline
+
+        # 1. 32 秒内应调度多段乐句，覆盖 >= 3 种不同动作语汇（非单一死板正弦 8 字），且无相邻重复语汇
+        assert len(timeline) >= 8
+        visited = {name for _, _, name in timeline}
+        assert visited.issubset(set(SINGING_MOTIF_NAMES))
+        assert len(visited) >= 3
+        for idx in range(1, len(timeline)):
+            assert timeline[idx][2] != timeline[idx - 1][2]
+
+        # stillness_pocket 留白时长严格落在 1.0–2.5s 舒适区间（末尾截断段除外）
+        for start_s, end_s, name in timeline[:-1]:
+            if name == "stillness_pocket":
+                assert 0.95 <= (end_s - start_s) <= 2.55
+
+        # 2. energetic_singing 幅度收敛在真实 VUP 面捕舒适区（95 分位绝不出现 >0.58 甩头）
+        hx = np.array([abs(f.head_x) for f in tr_energetic.frames])
+        hz = np.array([abs(f.head_z) for f in tr_energetic.frames])
+        bz = np.array([abs(f.body_z) for f in tr_energetic.frames])
+        assert float(np.percentile(hx, 95)) < 0.55
+        assert float(np.percentile(hz, 95)) < 0.50
+        assert float(np.percentile(bz, 95)) < 0.50
+
+        # 3. natural_cover_singing 比 energetic_singing 更加克制柔和
+        tr_cover = synth.synthesize(analysis, cover_script)
+        cover_bz = np.array([f.body_z for f in tr_cover.frames])
+        energetic_bz = np.array([f.body_z for f in tr_energetic.frames])
+        assert float(np.std(cover_bz)) < float(np.std(energetic_bz))
+
+        # 4. cool_stage_singing 眼神更慵懒克制、微笑度低于 energetic_singing
+        tr_cool = synth.synthesize(analysis, cool_script)
+        assert float(np.percentile([f.eye_open_left for f in tr_cool.frames], 90)) < 0.79
+        assert float(np.mean([f.mouth_smile for f in tr_cool.frames])) < float(
+            np.mean([f.mouth_smile for f in tr_energetic.frames])
+        ) - 0.08

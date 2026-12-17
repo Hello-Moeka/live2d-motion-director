@@ -45,6 +45,7 @@ async def create_project(body: CreateProjectRequest, request: Request) -> Projec
         name=body.name,
         mode=body.mode,
         script_text=body.script_text,
+        director_instruction=body.director_instruction,
         separate_vocals=body.separate_vocals,
         driver_mode=body.driver_mode,
     )
@@ -70,6 +71,7 @@ async def update_project(
             name=body.name,
             mode=body.mode,
             script_text=body.script_text,
+            director_instruction=body.director_instruction,
             separate_vocals=body.separate_vocals,
             driver_mode=body.driver_mode,
             audio_offset_ms=body.audio_offset_ms,
@@ -164,6 +166,7 @@ async def direct_project(
             project_id,
             mode=req.mode,
             preset=req.preset,
+            user_instruction=req.user_instruction,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

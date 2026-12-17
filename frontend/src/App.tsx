@@ -46,11 +46,36 @@ const DEFAULT_PLAYBACK: PlaybackState = {
   loop_start: 0,
   loop_end: 0,
   av_offset_ms: 0,
+  volume: 1,
   countdown_seconds: 3,
   countdown_remaining: 0,
   recording_mode: false,
   clock_mode: 'browser',
 };
+
+const VOLUME_STORAGE_KEY = 'live2d_director_volume';
+const MUTED_STORAGE_KEY = 'live2d_director_muted';
+
+function loadStoredVolume(): number {
+  try {
+    const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw !== null) {
+      const num = Number(raw);
+      if (Number.isFinite(num)) return Math.max(0, Math.min(1, num));
+    }
+  } catch {
+    // ignore
+  }
+  return 0.85;
+}
+
+function loadStoredMuted(): boolean {
+  try {
+    return window.localStorage.getItem(MUTED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 const ALL_CURVE_CHANNELS = CURVE_CHANNEL_META.map((c) => c.key);
 
@@ -62,8 +87,13 @@ export const App: React.FC = () => {
 
   // 本地编辑器表单态（避免每次按键打断输入）
   const [scriptText, setScriptText] = useState('');
+  const [directorInstruction, setDirectorInstruction] = useState('');
   const [mode, setMode] = useState<AudioMode>('speech');
   const [separateVocals, setSeparateVocals] = useState(false);
+
+  // 本地音量与静音状态（持久化至 localStorage）
+  const [volume, setVolume] = useState<number>(loadStoredVolume);
+  const [muted, setMuted] = useState<boolean>(loadStoredMuted);
 
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [systemCapabilities, setSystemCapabilities] = useState<SystemCapabilities | null>(null);
@@ -89,6 +119,8 @@ export const App: React.FC = () => {
   const wsRef = useRef<EventSocket | null>(null);
   const styleDebounceRef = useRef<number | null>(null);
   const scriptDebounceRef = useRef<number | null>(null);
+  const instructionDebounceRef = useRef<number | null>(null);
+  const volumeDebounceRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProjectId;
 
@@ -119,6 +151,7 @@ export const App: React.FC = () => {
         setProject(state);
         setActiveProjectId(projectId);
         setScriptText(state.meta.script_text);
+        setDirectorInstruction(state.meta.director_instruction ?? '');
         setMode(state.meta.mode);
         setSeparateVocals(state.meta.separate_vocals);
         setActiveJob(state.active_job);
@@ -210,6 +243,24 @@ export const App: React.FC = () => {
     };
   }, [loadProject, showToast]);
 
+  // 同步 HTML5 <audio> 音量与静音状态，并初始化同步后端音量
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.volume = muted ? 0 : Math.max(0, Math.min(1, volume));
+      audio.muted = muted;
+    }
+  }, [volume, muted, activeProjectId, audioCacheBust]);
+
+  useEffect(() => {
+    const effVol = muted ? 0 : volume;
+    void api.setVolume(effVol).catch(() => {
+      // 后端尚未就绪时忽略
+    });
+    // 仅首次挂载同步本地保存音量到后端
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // 同步 HTML5 <audio> 播放器与后端单调时钟
   useEffect(() => {
     const audio = audioRef.current;
@@ -291,11 +342,31 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleChangeDirectorInstruction = useCallback(
+    (nextVal: string) => {
+      setDirectorInstruction(nextVal);
+      if (!activeProjectId) return;
+      const pid = activeProjectId;
+      if (instructionDebounceRef.current !== null) {
+        window.clearTimeout(instructionDebounceRef.current);
+      }
+      instructionDebounceRef.current = window.setTimeout(() => {
+        void api.updateProject(pid, { director_instruction: nextVal });
+      }, 300);
+    },
+    [activeProjectId],
+  );
+
   const handleDirect = async (dirMode: 'local' | 'llm') => {
     if (!activeProjectId) return;
     setDirecting(dirMode);
     try {
-      const res = await api.directProject(activeProjectId, dirMode);
+      const res = await api.directProject(
+        activeProjectId,
+        dirMode,
+        undefined,
+        directorInstruction,
+      );
       setProject((prev) =>
         prev
           ? {
@@ -387,7 +458,7 @@ export const App: React.FC = () => {
   );
 
   // 播放、Scrubbing、循环与延迟补偿
-  const handlePlay = async () => {
+  const handlePlay = useCallback(async () => {
     if (!activeProjectId) return;
     try {
       if (playback.state === 'paused' && playback.project_id === activeProjectId) {
@@ -409,17 +480,89 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : '启动播放失败', 'error');
     }
-  };
+  }, [activeProjectId, playback, showToast]);
 
-  const handlePause = async () => {
+  const handlePause = useCallback(async () => {
     const next = await api.pause();
     setPlayback(next);
-  };
+  }, []);
 
   const handleStop = async () => {
     const next = await api.stop();
     setPlayback(next);
   };
+
+  // 全局空格键暂停 / 播放（位于输入控件内时不拦截）
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+          return;
+        }
+      }
+      if (!activeProjectId || !project?.has_motion) return;
+      e.preventDefault();
+      if (playback.state === 'playing' || playback.state === 'countdown') {
+        void handlePause();
+      } else {
+        void handlePlay();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeProjectId, handlePause, handlePlay, playback.state, project?.has_motion]);
+
+  const syncBackendVolume = useCallback((effVol: number, immediate = false) => {
+    if (volumeDebounceRef.current !== null) {
+      window.clearTimeout(volumeDebounceRef.current);
+      volumeDebounceRef.current = null;
+    }
+    if (immediate) {
+      void api.setVolume(effVol);
+      return;
+    }
+    volumeDebounceRef.current = window.setTimeout(() => {
+      void api.setVolume(effVol);
+    }, 80);
+  }, []);
+
+  const handleChangeVolume = useCallback(
+    (nextVol: number) => {
+      const clamped = Math.max(0, Math.min(1, nextVol));
+      setVolume(clamped);
+      const nextMuted = clamped <= 0.001;
+      setMuted(nextMuted);
+      try {
+        window.localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
+        window.localStorage.setItem(MUTED_STORAGE_KEY, String(nextMuted));
+      } catch {
+        // ignore
+      }
+      syncBackendVolume(nextMuted ? 0 : clamped, false);
+    },
+    [syncBackendVolume],
+  );
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const nextMuted = !prev;
+      const restoredVol = !nextMuted && volume <= 0.001 ? 0.8 : volume;
+      if (!nextMuted && volume <= 0.001) {
+        setVolume(restoredVol);
+      }
+      try {
+        window.localStorage.setItem(VOLUME_STORAGE_KEY, String(restoredVol));
+        window.localStorage.setItem(MUTED_STORAGE_KEY, String(nextMuted));
+      } catch {
+        // ignore
+      }
+      syncBackendVolume(nextMuted ? 0 : restoredVol, true);
+      return nextMuted;
+    });
+  }, [syncBackendVolume, volume]);
 
   const handleSeek = useCallback(
     (timeSec: number) => {
@@ -578,6 +721,10 @@ export const App: React.FC = () => {
         onToggleLoop={() => void handleToggleLoop()}
         onToggleRecordingMode={() => void handleToggleRecordingMode()}
         onChangeAvOffset={(ms) => void handleChangeAvOffset(ms)}
+        volume={volume}
+        muted={muted}
+        onChangeVolume={handleChangeVolume}
+        onToggleMute={handleToggleMute}
       />
 
       {/* 三栏主工作区 */}
@@ -593,6 +740,8 @@ export const App: React.FC = () => {
             }
             showToast('已将本地 ASR 识别文本导入台本编辑区，可随时插入表情标签', 'ok');
           }}
+          directorInstruction={directorInstruction}
+          onChangeDirectorInstruction={handleChangeDirectorInstruction}
           mode={mode}
           onChangeMode={(m) => {
             setMode(m);

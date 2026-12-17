@@ -11,6 +11,9 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Volume1,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { formatTimecode } from '../constants/labels';
 import type {
@@ -39,6 +42,10 @@ interface TopBarProps {
   onToggleLoop: () => void;
   onToggleRecordingMode: () => void;
   onChangeAvOffset: (offsetMs: number) => void;
+  volume: number;
+  muted: boolean;
+  onChangeVolume: (volume: number) => void;
+  onToggleMute: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -59,6 +66,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleLoop,
   onToggleRecordingMode,
   onChangeAvOffset,
+  volume,
+  muted,
+  onChangeVolume,
+  onToggleMute,
 }) => {
   const [showNewModal, setShowNewModal] = useState(false);
   const [newName, setNewName] = useState('');
@@ -155,7 +166,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                   ? 'bg-rose-500 text-white hover:bg-rose-400 shadow-sm shadow-rose-500/30'
                   : 'bg-sky-500 text-slate-950 hover:bg-sky-400 shadow-sm shadow-sky-500/25'
             }`}
-            title={isPlaying ? '暂停同步播放' : playback.recording_mode ? '3秒倒计时后录制推流' : '开始同步预览播放'}
+            title={
+              isPlaying
+                ? '暂停同步播放 (Space)'
+                : playback.recording_mode
+                  ? '3秒倒计时后录制推流 (Space)'
+                  : '开始同步预览播放 (Space)'
+            }
           >
             {isPlaying ? (
               <>
@@ -246,6 +263,43 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               +
             </button>
+          </div>
+
+          <div className="mx-1 h-4 w-px bg-studio-border" />
+
+          {/* 音量调节与一键静音 */}
+          <div className="flex items-center gap-1.5" title="调节播放音量（点击图标一键静音/恢复）">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className={`flex h-6 w-6 items-center justify-center rounded border transition ${
+                muted || volume <= 0.001
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                  : 'border-studio-border bg-studio-elevated text-slate-300 hover:text-sky-300'
+              }`}
+              title={muted || volume <= 0.001 ? '取消静音' : '一键静音'}
+            >
+              {muted || volume <= 0.001 ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : volume < 0.5 ? (
+                <Volume1 className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={muted ? 0 : volume}
+              onChange={(e) => onChangeVolume(Number(e.target.value))}
+              className="studio-slider w-16"
+              aria-label="播放音量"
+            />
+            <span className="hidden lg:inline w-8 font-mono text-[10px] tabular-nums text-studio-muted text-right">
+              {Math.round((muted ? 0 : volume) * 100)}%
+            </span>
           </div>
 
           <div className="mx-1 h-4 w-px bg-studio-border" />

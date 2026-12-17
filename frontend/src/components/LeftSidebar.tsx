@@ -23,11 +23,32 @@ import type {
   SystemCapabilities,
 } from '../types/api';
 
+const DIRECTOR_INSTRUCTION_CHIPS: Array<{ label: string; text: string }> = [
+  {
+    label: '真人克制自然',
+    text: '整体动作克制自然、像真人坐着面捕翻唱，多留动静对比，少夸张甩头与机械摇摆。',
+  },
+  {
+    label: '元气俏皮灵动',
+    text: '元气少女感、活泼俏皮，副歌多轻快点拍与笑眼互动，间奏保持灵动眼神交流。',
+  },
+  {
+    label: '高冷御姐少笑',
+    text: '高冷酷飒御姐人设，表情克制少大笑，多沉稳侧颜凝视与低频微律动。',
+  },
+  {
+    label: '抒情多闭眼沉浸',
+    text: '温柔深情叙事感，高音与长音处多柔缓闭眼沉浸，呼吸与眼神细腻缓慢。',
+  },
+];
+
 interface LeftSidebarProps {
   project: ProjectState | null;
   scriptText: string;
   onChangeScriptText: (val: string) => void;
   onImportRecognizedScript: (text: string) => void;
+  directorInstruction: string;
+  onChangeDirectorInstruction: (val: string) => void;
   mode: AudioMode;
   onChangeMode: (mode: AudioMode) => void;
   separateVocals: boolean;
@@ -47,6 +68,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   scriptText,
   onChangeScriptText,
   onImportRecognizedScript,
+  directorInstruction,
+  onChangeDirectorInstruction,
   mode,
   onChangeMode,
   separateVocals,
@@ -359,6 +382,48 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 </button>
               </div>
             )}
+
+            {/* 附加导演提示词（辅助 LLM 智能编排） */}
+            <div className="rounded-lg border border-violet-500/30 bg-[#0d111e] p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-violet-200">
+                  附加导演提示词（辅助 LLM 编排）
+                </span>
+                {directorInstruction.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeDirectorInstruction('')}
+                    className="text-[10px] text-studio-muted hover:text-slate-200"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {DIRECTOR_INSTRUCTION_CHIPS.map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => {
+                      const trimmed = directorInstruction.trim();
+                      if (trimmed.includes(chip.text)) return;
+                      onChangeDirectorInstruction(trimmed ? `${trimmed} ${chip.text}` : chip.text);
+                    }}
+                    className="rounded border border-violet-400/35 bg-violet-500/12 px-1.5 py-0.5 text-[10px] text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/20 transition"
+                    title={chip.text}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                rows={2}
+                value={directorInstruction}
+                onChange={(e) => onChangeDirectorInstruction(e.target.value)}
+                placeholder="输入人设、动作克制度、表情偏好等要求（点击「LLM 智能编排」时自动生效）..."
+                className="w-full resize-none rounded-md border border-studio-border bg-[#090d15] px-2 py-1.5 text-[11px] leading-snug text-slate-100 placeholder:text-slate-600 focus:border-violet-400 focus:outline-none"
+              />
+            </div>
 
             {/* 双模式导演编排 */}
             <div className="grid grid-cols-2 gap-2 pt-0.5">

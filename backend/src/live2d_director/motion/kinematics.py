@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -27,7 +27,7 @@ from live2d_director.motion.dynamics import (
     derive_child_seeds,
     fractional_delay,
 )
-from live2d_director.motion.presets import MotionPreset
+from live2d_director.motion.presets import SINGING_MOTIF_NAMES, MotionPreset
 from live2d_director.schemas.audio import (
     AcousticFrames,
     AudioAnalysisResult,
@@ -42,14 +42,14 @@ from live2d_director.schemas.script import (
     PerformanceScript,
 )
 
-# 音乐段落能量/律动倍率表（唱歌模式）
+# 音乐段落能量/律动倍率表（唱歌模式：副歌收敛至 1.16，杜绝过大幅度甩头）
 _SECTION_GROOVE_SCALE: dict[MusicSectionType, float] = {
-    MusicSectionType.INTRO: 0.62,
-    MusicSectionType.VERSE: 0.72,
-    MusicSectionType.PRE_CHORUS: 1.08,
-    MusicSectionType.CHORUS: 1.38,
-    MusicSectionType.INSTRUMENTAL: 1.18,
-    MusicSectionType.OUTRO: 0.58,
+    MusicSectionType.INTRO: 0.58,
+    MusicSectionType.VERSE: 0.68,
+    MusicSectionType.PRE_CHORUS: 0.94,
+    MusicSectionType.CHORUS: 1.16,
+    MusicSectionType.INSTRUMENTAL: 0.96,
+    MusicSectionType.OUTRO: 0.52,
 }
 
 # 情绪对基础姿态的柔和偏置：(head_y_bias, head_z_bias, pos_z_bias, arousal_boost)
@@ -93,6 +93,8 @@ class KinematicsOutput:
     """泊松自发微歪头思考伴随的水平轻瞥偏移 [-0.35, 0.35]。"""
     spontaneous_gaze_y: FloatArray
     """泊松自发微歪头思考伴随的垂直轻瞥偏移 [-0.35, 0.35]。"""
+    motif_timeline: list[tuple[float, float, str]] = field(default_factory=list)
+    """唱歌模式下乐句级多模态动作语汇调度记录 [(start_s, end_s, motif_name), ...]。"""
 
 
 def _align_array(values: list[float] | list[bool], num_frames: int, default: float = 0.0) -> FloatArray:
@@ -262,6 +264,7 @@ class KinematicsEngine:
 
         # 4. 双场景核心表演策略（speech vs singing）
         is_singing = analysis.mode == AudioMode.SINGING or script.mode == AudioMode.SINGING
+        motif_timeline: list[tuple[float, float, str]] = []
         if is_singing:
             (
                 s_hx,
@@ -274,6 +277,7 @@ class KinematicsEngine:
                 s_py,
                 s_pz,
                 s_brow,
+                motif_timeline,
             ) = self._singing_strategy(
                 analysis=analysis,
                 preset=preset,
@@ -462,6 +466,7 @@ class KinematicsEngine:
             spontaneous_lip_part=sp_lip_part,
             spontaneous_gaze_x=sp_gx,
             spontaneous_gaze_y=sp_gy,
+            motif_timeline=motif_timeline,
         )
 
     def _compute_emotion_posture(
@@ -616,62 +621,298 @@ class KinematicsEngine:
         FloatArray,
         FloatArray,
         FloatArray,
+        list[tuple[float, float, str]],
     ]:
-        """唱歌策略：锚定 BeatGrid 节拍 8 字/钟摆律动、段落强弱自适应、高音仰头前倾与颤音共振。"""
+        """唱歌策略：乐句级 5 模态动作语汇状态机 + 舒适区节拍律动 + 高音张力与颤音共振。
+
+        通过 4–8 拍乐句窗口与马尔可夫转移在 5 种真实演唱动作语汇之间自然交叉淡入淡出：
+        - ``gentle_sway``：轻盈微摇（舒适区小幅 8 字/钟摆）
+        - ``phrase_lean_tilt``：倾诉微歪头 + 身体轻前倾，大幅收窄左右晃动
+        - ``accent_micro_nod``：轻快节拍点拍，横向晃动极小
+        - ``stillness_pocket``：1–2.5 秒动静留白，暂停律动只留呼吸与眼神
+        - ``stage_glance``：温柔侧颜轻转再回望镜头
+        """
         n = times.shape[0]
         duration = n * dt
 
         # 1. 构建严格锚定 BeatGrid 的连续节拍相位 beta(t)（每拍递增 1.0）
         beat_phase, onset_env = self._build_beat_phase(analysis.beat_grid, times, duration, dt)
 
-        # 2. 按音乐段落（副歌放大 / 主歌克制 / 间奏沉浸摇摆）计算平滑律动增益
+        # 2. 按音乐段落（副歌 1.16x / 主歌 0.68x / 间奏 0.96x）计算平滑律动增益
         section_scale = self._compute_section_scale(analysis.sections, times, dt)
 
-        # 叠加有机 Perlin 幅度呼吸与随机起伏，杜绝绝对等幅的机械正弦感
+        # 3. 调度乐句级 5 模态动作语汇权重矩阵与方向/侧颜包络（平滑交叉淡入淡出）
+        motif_weights, motif_dir, glance_arc, motif_timeline = self._schedule_singing_motifs(
+            analysis=analysis,
+            preset=preset,
+            times=times,
+            dt=dt,
+            is_speech=is_speech,
+            seed=seed,
+        )
+        w_sway, w_lean, w_nod, w_still, w_glance = (
+            motif_weights[0],
+            motif_weights[1],
+            motif_weights[2],
+            motif_weights[3],
+            motif_weights[4],
+        )
+
+        # 叠加有机 Perlin 幅度呼吸与轻微相位游走，杜绝机械正弦感
         rand = float(np.clip(preset.randomness, 0.0, 1.0))
-        amp_var = 0.88 + (0.12 + 0.20 * rand) * PerlinNoise1D(seed + 401).fbm(times, base_freq=0.14, octaves=2)
+        amp_var = 0.88 + (0.10 + 0.18 * rand) * PerlinNoise1D(seed + 401).fbm(times, base_freq=0.14, octaves=2)
         phase_jitter = (0.04 + 0.14 * rand) * PerlinNoise1D(seed + 409).fbm(times, base_freq=0.11, octaves=2)
 
         groove = preset.groove_strength * section_scale * amp_var
         theta = math.pi * beat_phase + phase_jitter
 
-        # 柔和 8 字形 / 钟摆律动（水平 1x 节拍半周期，垂直 2x 节拍形成经典 Lissajous 8 字轨迹）
         sway_horiz = np.sin(theta)
         sway_roll = np.sin(theta - 0.35)
         bounce_vert = -np.cos(2.0 * theta)  # 强拍微沉、反拍轻扬
 
-        # 头部与身体协同形成分层律动（身体偏重左右钟摆，头部兼顾 8 字起伏与节奏微点）
-        hx = 0.24 * groove * np.sin(theta + 0.22)
-        hy = 0.14 * groove * bounce_vert - 0.12 * onset_env * preset.nod_strength * section_scale
-        hz = 0.30 * groove * sway_roll * preset.tilt_strength
+        # --- 语汇 1: gentle_sway（轻盈微摇，收敛至真实 VUP 面捕舒适区 ±6°~15°） ---
+        hx_sway = 0.16 * groove * np.sin(theta + 0.22)
+        hy_sway = 0.08 * groove * bounce_vert - 0.06 * onset_env * preset.nod_strength * section_scale
+        hz_sway = 0.20 * groove * sway_roll * preset.tilt_strength
+        bx_sway = 0.14 * groove * sway_horiz
+        by_sway = 0.07 * groove * bounce_vert
+        bz_sway = 0.27 * groove * sway_horiz
+        px_sway = 0.17 * groove * sway_horiz
+        py_sway = 0.08 * groove * bounce_vert
+        pz_sway = 0.06 * (section_scale - 0.85)
 
-        bx = 0.18 * groove * sway_horiz
-        by = 0.12 * groove * bounce_vert
-        bz = 0.38 * groove * sway_horiz
+        # --- 语汇 2: phrase_lean_tilt（倾诉微歪头 + 身体轻前倾，大幅收窄左右晃动） ---
+        hx_lean = 0.07 * motif_dir + 0.04 * groove * sway_horiz
+        hy_lean = 0.04 * groove * bounce_vert
+        hz_lean = 0.24 * motif_dir * preset.tilt_strength + 0.05 * groove * sway_roll
+        bx_lean = 0.05 * motif_dir + 0.03 * groove * sway_horiz
+        by_lean = 0.09 * (0.60 + 0.40 * section_scale)
+        bz_lean = 0.06 * groove * sway_horiz - 0.06 * motif_dir
+        px_lean = 0.04 * groove * sway_horiz
+        py_lean = 0.03 * groove * bounce_vert
+        pz_lean = 0.18 * (0.65 + 0.35 * section_scale)
 
-        px = 0.26 * groove * sway_horiz
-        py = 0.14 * groove * bounce_vert
-        pz = 0.10 * (section_scale - 0.85) + 0.12 * asymmetric_smooth(rms_norm, dt=dt, attack_s=0.15, release_s=0.35)
+        # --- 语汇 3: accent_micro_nod（轻快节拍点拍，横向晃动极小） ---
+        beat_dip = np.maximum(0.0, np.cos(2.0 * theta))
+        nod_pulse = -0.19 * groove * (0.45 + 0.55 * onset_env) * beat_dip
+        nod_scale = 0.70 + 0.55 * preset.nod_strength
+        hx_nod = 0.04 * groove * sway_horiz + 0.04 * motif_dir
+        hy_nod = nod_pulse * nod_scale
+        hz_nod = 0.09 * motif_dir * preset.tilt_strength + 0.05 * groove * sway_roll
+        bx_nod = 0.03 * groove * sway_horiz
+        by_nod = 0.42 * nod_pulse
+        bz_nod = 0.06 * groove * sway_horiz
+        px_nod = 0.03 * groove * sway_horiz
+        py_nod = 0.48 * nod_pulse
+        pz_nod = 0.05 * section_scale
 
-        # 3. 高音张力（f0_norm > 0.72）：头部微仰 + 身体微前倾拉近 Z + 挑眉
+        # --- 语汇 4: stillness_pocket（1–2.5 秒动静留白，暂停律动只留呼吸与眼神） ---
+        hx_still = 0.02 * groove * sway_horiz
+        hy_still = 0.015 * bounce_vert
+        hz_still = 0.04 * motif_dir
+        bx_still = 0.01 * groove * sway_horiz
+        by_still = 0.015 * np.ones(n, dtype=np.float64)
+        bz_still = 0.02 * groove * sway_horiz
+        px_still = 0.01 * groove * sway_horiz
+        py_still = 0.01 * np.ones(n, dtype=np.float64)
+        pz_still = 0.02 * np.ones(n, dtype=np.float64)
+
+        # --- 语汇 5: stage_glance（温柔侧颜轻转再回望镜头） ---
+        hx_glance = 0.32 * glance_arc + 0.05 * groove * sway_horiz
+        hy_glance = 0.05 * np.abs(glance_arc) + 0.04 * groove * bounce_vert
+        hz_glance = -0.14 * glance_arc * preset.tilt_strength + 0.06 * groove * sway_roll
+        bx_glance = 0.16 * glance_arc + 0.04 * groove * sway_horiz
+        by_glance = 0.04 * np.abs(glance_arc)
+        bz_glance = 0.10 * groove * sway_horiz - 0.05 * glance_arc
+        px_glance = 0.07 * glance_arc + 0.05 * groove * sway_horiz
+        py_glance = 0.04 * groove * bounce_vert
+        pz_glance = 0.04 * section_scale
+
+        # 按平滑交叉权重融合 5 种演唱语汇
+        hx = w_sway * hx_sway + w_lean * hx_lean + w_nod * hx_nod + w_still * hx_still + w_glance * hx_glance
+        hy = w_sway * hy_sway + w_lean * hy_lean + w_nod * hy_nod + w_still * hy_still + w_glance * hy_glance
+        hz = w_sway * hz_sway + w_lean * hz_lean + w_nod * hz_nod + w_still * hz_still + w_glance * hz_glance
+        bx = w_sway * bx_sway + w_lean * bx_lean + w_nod * bx_nod + w_still * bx_still + w_glance * bx_glance
+        by = w_sway * by_sway + w_lean * by_lean + w_nod * by_nod + w_still * by_still + w_glance * by_glance
+        bz = w_sway * bz_sway + w_lean * bz_lean + w_nod * bz_nod + w_still * bz_still + w_glance * bz_glance
+        px = w_sway * px_sway + w_lean * px_lean + w_nod * px_nod + w_still * px_still + w_glance * px_glance
+        py = w_sway * py_sway + w_lean * py_lean + w_nod * py_nod + w_still * py_still + w_glance * py_glance
+        pz = (
+            w_sway * pz_sway
+            + w_lean * pz_lean
+            + w_nod * pz_nod
+            + w_still * pz_still
+            + w_glance * pz_glance
+            + 0.08 * asymmetric_smooth(rms_norm, dt=dt, attack_s=0.15, release_s=0.35)
+        )
+
+        # 4. 高音张力（f0_norm > 0.72）：头部微仰 + 身体微前倾拉近 Z + 挑眉（收敛至自然幅度）
         vocal_active = np.maximum(is_speech, (rms_norm > 0.12).astype(np.float64))
         high_raw = np.clip((f0_norm - 0.72) / 0.28, 0.0, 1.0) * vocal_active * (0.45 + 0.55 * rms_norm)
         high_env = asymmetric_smooth(high_raw, dt=dt, attack_s=0.09, release_s=0.26)
 
         lift = preset.high_note_lift
-        hy += 0.44 * lift * high_env
-        by += 0.16 * lift * high_env
-        pz += 0.34 * lift * high_env
-        brow = 0.52 * lift * high_env
+        hy += 0.34 * lift * high_env
+        by += 0.12 * lift * high_env
+        pz += 0.24 * lift * high_env
+        brow = 0.46 * lift * high_env + 0.08 * w_lean
 
-        # 4. 颤音段头部细微共振微动（~5.8Hz，幅度克制自然）
+        # 5. 颤音段头部细微共振微动（~5.8Hz，幅度克制自然）
         vib_env = asymmetric_smooth(vibrato * vocal_active, dt=dt, attack_s=0.08, release_s=0.18)
         vib_osc = np.sin(2.0 * math.pi * 5.8 * times + 0.5 * phase_jitter)
-        vib_amp = 0.045 * preset.vibrato_resonance * vib_env
+        vib_amp = 0.032 * preset.vibrato_resonance * vib_env
         hz += vib_amp * vib_osc
         hy += 0.65 * vib_amp * np.cos(2.0 * math.pi * 5.8 * times)
 
-        return hx, hy, hz, bx, by, bz, px, py, pz, brow
+        return hx, hy, hz, bx, by, bz, px, py, pz, brow, motif_timeline
+
+    def _schedule_singing_motifs(
+        self,
+        analysis: AudioAnalysisResult,
+        preset: MotionPreset,
+        times: FloatArray,
+        dt: float,
+        is_speech: FloatArray,
+        seed: int,
+    ) -> tuple[FloatArray, FloatArray, FloatArray, list[tuple[float, float, str]]]:
+        """乐句级多模态动作语汇状态机（Phrase Motif Scheduler）。
+
+        按 4–8 拍乐句窗口与马尔可夫转移在 5 类真实演唱语汇间切换，
+        并结合音乐段落（主歌/副歌/间奏）动态调节各语汇亲和度与交叉淡入淡出权重。
+        """
+        n = times.shape[0]
+        duration = n * dt
+        num_motifs = len(SINGING_MOTIF_NAMES)  # 5
+        raw_weights = np.zeros((num_motifs, n), dtype=np.float64)
+        raw_dir = np.zeros(n, dtype=np.float64)
+        glance_arc = np.zeros(n, dtype=np.float64)
+        timeline: list[tuple[float, float, str]] = []
+
+        if n == 0:
+            return raw_weights, raw_dir, glance_arc, timeline
+
+        # 估计单拍时长（秒）
+        beats = sorted(float(b) for b in analysis.beat_grid.beats if b >= 0.0)
+        if len(beats) >= 2:
+            beat_dur = float(np.median(np.diff(beats)))
+        elif analysis.beat_grid.bpm > 20.0:
+            beat_dur = 60.0 / float(analysis.beat_grid.bpm)
+        else:
+            beat_dur = 60.0 / 96.0
+        beat_dur = float(np.clip(beat_dur, 0.32, 0.92))
+
+        rng = np.random.default_rng(seed + 433)
+        rand = float(np.clip(preset.randomness, 0.0, 1.0))
+        dir_chain = MarkovDirectionChain(randomness=max(0.25, rand), seed=seed + 449)
+        base_probs = np.array(preset.motif_weights, dtype=np.float64)
+        if base_probs.shape[0] != num_motifs or float(np.sum(base_probs)) <= 0.0:
+            base_probs = np.array([0.28, 0.24, 0.18, 0.16, 0.14], dtype=np.float64)
+
+        def _section_at(t_sec: float) -> MusicSectionType | None:
+            for sec in analysis.sections:
+                if sec.start <= t_sec < sec.end:
+                    return sec.section_type
+            return None
+
+        # 预先定位人声换句停顿点（is_speech 下降沿），用于将乐句边界自然吸附到乐句尾
+        phrase_breaks: list[float] = []
+        for i in range(1, n):
+            if is_speech[i - 1] > 0.5 and is_speech[i] <= 0.5:
+                phrase_breaks.append(float(times[i]))
+
+        t_cur = 0.0
+        prev_motif = -1
+        step_idx = 0
+
+        while t_cur < duration - 1e-6:
+            sec_type = _section_at(t_cur + 0.3)
+            probs = base_probs.copy()
+
+            # 段落上下文调制：主歌重倾诉留白、副歌重灵动微摇与点拍、间奏重流动与侧颜杜绝站桩
+            if sec_type == MusicSectionType.CHORUS:
+                probs *= np.array([1.35, 0.85, 1.30, 0.45, 1.15])
+            elif sec_type == MusicSectionType.VERSE:
+                probs *= np.array([0.90, 1.35, 0.85, 1.30, 0.90])
+            elif sec_type == MusicSectionType.INSTRUMENTAL:
+                probs *= np.array([1.65, 0.70, 0.65, 0.12, 1.45])
+            elif sec_type in (MusicSectionType.INTRO, MusicSectionType.OUTRO):
+                probs *= np.array([1.10, 1.15, 0.50, 1.25, 1.10])
+
+            # 马尔可夫非重复转移：避免同一语汇机械死板连续霸屏
+            if 0 <= prev_motif < num_motifs:
+                probs[prev_motif] = 0.0
+
+            p_sum = float(np.sum(probs))
+            if p_sum <= 1e-9:
+                probs = np.ones(num_motifs, dtype=np.float64) / num_motifs
+            else:
+                probs /= p_sum
+
+            if rand <= 0.0:
+                # 确定性模式按权重排序轮转，依然保持完整 5 语汇交替
+                order = np.argsort(-probs)
+                motif_idx = int(order[step_idx % min(3, num_motifs)])
+                if motif_idx == prev_motif:
+                    motif_idx = int(order[(step_idx + 1) % num_motifs])
+            else:
+                motif_idx = int(rng.choice(num_motifs, p=probs))
+
+            motif_name = SINGING_MOTIF_NAMES[motif_idx]
+
+            # 计算窗口时长：stillness_pocket 严格 1.0–2.5s 动静留白，其余为 4–8 拍乐句窗
+            if motif_name == "stillness_pocket":
+                win_dur = 1.65 if rand <= 0.0 else float(rng.uniform(1.10, 2.35))
+            else:
+                beats_in_win = 6 if rand <= 0.0 else int(rng.choice([4, 6, 8], p=[0.35, 0.40, 0.25]))
+                win_dur = float(np.clip(beats_in_win * beat_dur, 1.6, 4.8))
+
+            t_end = min(duration, t_cur + win_dur)
+            # 若附近 ±0.35s 有人声乐句结束点，则自然吸附至句尾换语汇
+            if motif_name != "stillness_pocket" and phrase_breaks and t_end < duration - 0.5:
+                for pb in phrase_breaks:
+                    if abs(pb - t_end) <= 0.35 and pb - t_cur >= 1.2:
+                        t_end = min(duration, pb)
+                        break
+
+            i0 = max(0, int(math.floor(t_cur / dt)))
+            i1 = min(n, int(math.ceil(t_end / dt)))
+            if i1 <= i0:
+                t_cur = t_end + dt
+                continue
+
+            raw_weights[motif_idx, i0:i1] = 1.0
+            direction = dir_chain.next_direction()
+            raw_dir[i0:i1] = direction
+
+            if motif_name == "stage_glance":
+                # 温柔侧颜轻转再回望镜头（钟形拱曲线：中段侧颜，首尾平稳回望镜头）
+                seg_u = np.linspace(0.0, 1.0, i1 - i0, dtype=np.float64)
+                glance_arc[i0:i1] = direction * (np.sin(math.pi * seg_u) ** 1.35)
+
+            timeline.append((round(t_cur, 3), round(t_end, 3), motif_name))
+            prev_motif = motif_idx
+            step_idx += 1
+            t_cur = t_end
+
+        # 二阶低通交叉淡入淡出（~0.45s 丝滑切换，每帧权重严格归一化之和为 1）
+        smooth_weights = np.empty_like(raw_weights)
+        for m in range(num_motifs):
+            smooth_weights[m] = np.clip(
+                SecondOrderFilter(f=1.15, zeta=0.98, r=0.0).process_array(raw_weights[m], dt=dt),
+                0.0,
+                1.0,
+            )
+        w_sum = np.sum(smooth_weights, axis=0)
+        safe_sum = np.where(w_sum > 1e-6, w_sum, 1.0)
+        smooth_weights = smooth_weights / safe_sum
+        # 兜底全零帧回退到 gentle_sway
+        zero_mask = w_sum <= 1e-6
+        if np.any(zero_mask):
+            smooth_weights[0, zero_mask] = 1.0
+
+        smooth_dir = SecondOrderFilter(f=1.05, zeta=0.96, r=0.0).process_array(raw_dir, dt=dt)
+        smooth_glance = SecondOrderFilter(f=1.40, zeta=0.95, r=0.0).process_array(glance_arc, dt=dt)
+        return smooth_weights, smooth_dir, smooth_glance, timeline
 
     def _build_beat_phase(
         self,

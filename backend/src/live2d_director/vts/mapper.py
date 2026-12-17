@@ -64,6 +64,10 @@ BIPOLAR_ENHANCED_PARAMS: frozenset[str] = frozenset(
     {"SimBodyAngleX", "SimBodyAngleY", "SimBodyAngleZ", "SimBrowForm"}
 )
 
+# 眼睑睁开度参数：真实 VTS 上限常为 1.5~1.9（默认睁眼 1.0），超出 1.0 为瞪眼区间
+EYE_OPEN_PARAMS: frozenset[str] = frozenset({"EyeOpenLeft", "EyeOpenRight"})
+EYE_OPEN_SAFE_MAX: float = 1.05
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else (high if value > high else value)
@@ -84,6 +88,19 @@ def _map_unipolar(norm_value: float, bounds: ParameterBounds) -> float:
     u = _clamp(float(norm_value), 0.0, 1.0)
     mapped = bounds.min + u * (bounds.max - bounds.min)
     return _clamp(mapped, bounds.min, bounds.max)
+
+
+def _map_eye_open(norm_value: float, bounds: ParameterBounds) -> float:
+    """将眼睑睁开度 [0, 1] 映射至生理安全区间，防止 VTS max=1.5~1.9 拉伸导致瞪眼。"""
+    u = _clamp(float(norm_value), 0.0, 1.0)
+    if bounds.max > 1.0:
+        safe_max = min(bounds.max, max(bounds.default, 1.0), EYE_OPEN_SAFE_MAX)
+        if safe_max <= bounds.min:
+            safe_max = bounds.max
+    else:
+        safe_max = bounds.max
+    mapped = bounds.min + u * (safe_max - bounds.min)
+    return _clamp(mapped, bounds.min, safe_max)
 
 
 class DualModeParameterMapper:
@@ -260,6 +277,19 @@ class DualModeParameterMapper:
         bounds = self._bounds[param_name]
         out.append(VTSParameterValue(id=param_name, value=_map_unipolar(norm_value, bounds)))
 
+    def _emit_eye_open(
+        self,
+        out: list[VTSParameterValue],
+        param_name: str,
+        norm_value: float,
+        *,
+        check_default_availability: bool = True,
+    ) -> None:
+        if check_default_availability and not self._is_default_param_available(param_name):
+            return
+        bounds = self._bounds[param_name]
+        out.append(VTSParameterValue(id=param_name, value=_map_eye_open(norm_value, bounds)))
+
     def _map_standard(self, frame: MotionFrame) -> list[VTSParameterValue]:
         """标准兼容模式：将身体三轴与呼吸柔化耦合进 FacePosition / FaceAngle，并将 VBridger 口型降级融合。"""
         breath_delta = frame.breath - 0.5  # 中性 0.5 时为 0.0
@@ -300,8 +330,8 @@ class DualModeParameterMapper:
 
         self._emit_unipolar(values, "MouthOpen", eff_mouth_open)
         self._emit_unipolar(values, "MouthSmile", eff_mouth_smile)
-        self._emit_unipolar(values, "EyeOpenLeft", frame.eye_open_left)
-        self._emit_unipolar(values, "EyeOpenRight", frame.eye_open_right)
+        self._emit_eye_open(values, "EyeOpenLeft", frame.eye_open_left)
+        self._emit_eye_open(values, "EyeOpenRight", frame.eye_open_right)
 
         self._emit_bipolar(values, "EyeLeftX", frame.eye_left_x)
         self._emit_bipolar(values, "EyeLeftY", frame.eye_left_y)
@@ -331,8 +361,8 @@ class DualModeParameterMapper:
 
         self._emit_unipolar(values, "MouthOpen", frame.mouth_open)
         self._emit_unipolar(values, "MouthSmile", frame.mouth_smile)
-        self._emit_unipolar(values, "EyeOpenLeft", frame.eye_open_left)
-        self._emit_unipolar(values, "EyeOpenRight", frame.eye_open_right)
+        self._emit_eye_open(values, "EyeOpenLeft", frame.eye_open_left)
+        self._emit_eye_open(values, "EyeOpenRight", frame.eye_open_right)
 
         self._emit_bipolar(values, "EyeLeftX", frame.eye_left_x)
         self._emit_bipolar(values, "EyeLeftY", frame.eye_left_y)

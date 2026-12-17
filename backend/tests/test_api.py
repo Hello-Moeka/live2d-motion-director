@@ -62,9 +62,23 @@ def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
         assert presets_resp.status_code == 200
         presets = presets_resp.json()
         preset_ids = {item["id"] for item in presets}
-        assert {"energetic_singing", "ballad_singing", "natural_speech", "passionate_speech"} == preset_ids
+        expected_ids = {
+            "natural_cover_singing",
+            "idol_fresh_singing",
+            "energetic_singing",
+            "ballad_singing",
+            "cool_stage_singing",
+            "natural_speech",
+            "passionate_speech",
+        }
+        assert expected_ids == preset_ids
+        singing_presets = [p for p in presets if p["recommended_mode"] == "singing"]
+        speech_presets = [p for p in presets if p["recommended_mode"] == "speech"]
+        assert len(singing_presets) == 5
+        assert len(speech_presets) == 2
         for item in presets:
             assert 0.0 <= item["style"]["randomness"] <= 1.0
+            assert item["description"]
 
         secret = "sk-live2d-super-secret-9876543210"
         upd = client.put(
@@ -366,6 +380,17 @@ def test_playback_controls_and_websocket_stream(tmp_path: Path) -> None:
             ev_seek = ws.receive_json()
             assert ev_seek["type"] == "playback_state"
 
+            # 实时音量调节与静音（同步至 SyncPlaybackEngine 并广播 WebSocket）
+            vol_resp = client.post("/api/playback/volume", json={"volume": 0.45})
+            assert vol_resp.status_code == 200
+            assert vol_resp.json()["volume"] == 0.45
+            ev_vol = ws.receive_json()
+            assert ev_vol["type"] == "playback_state"
+            assert ev_vol["data"]["volume"] == 0.45
+            assert client.post("/api/playback/volume", json={"volume": 0.0}).json()["volume"] == 0.0
+            ws.receive_json()
+            assert client.post("/api/playback/volume", json={"volume": 1.5}).status_code == 422
+
             # 启动带预备拍倒计时的录制播放
             play_resp = client.post(
                 "/api/playback/play",
@@ -519,3 +544,61 @@ def test_config_timeout_range_and_test_llm_endpoint(tmp_path: Path, monkeypatch:
         assert err_data["model"] == "gpt-6.3-astra"
         assert err_data["error"]
         assert saved_secret not in real_err.text
+
+
+def test_director_instruction_persistence_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 ProjectMeta.director_instruction 持久化并透传给 DirectorService.generate_script_with_metadata。"""
+    app = _make_test_app(tmp_path)
+    wav_bytes = _make_wav_bytes(1.0)
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/projects",
+            json={"name": "导演提示词测试", "mode": "singing"},
+        ).json()["project_id"]
+        assert client.post(
+            f"/api/projects/{pid}/audio",
+            files={"file": ("song.wav", wav_bytes, "audio/wav")},
+        ).status_code == 200
+
+        instruction = "高冷御姐少笑，副歌克制侧颜凝视"
+        patch_resp = client.patch(
+            f"/api/projects/{pid}",
+            json={"director_instruction": instruction},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["director_instruction"] == instruction
+
+        job_id = client.post(f"/api/projects/{pid}/analyze").json()["job_id"]
+        for _ in range(120):
+            if client.get(f"/api/jobs/{job_id}").json()["status"] == "completed":
+                break
+            time.sleep(0.04)
+
+        from live2d_director.director.service import DirectorService
+
+        seen_instructions: list[str] = []
+        orig_method = DirectorService.generate_script_with_metadata
+
+        async def spy_generate(self, analysis, **kwargs):
+            seen_instructions.append(str(kwargs.get("user_instruction", "")))
+            return await orig_method(self, analysis, **kwargs)
+
+        monkeypatch.setattr(DirectorService, "generate_script_with_metadata", spy_generate)
+
+        # 不显式传 user_instruction 时，应自动读取已持久化的 project.meta.director_instruction
+        resp1 = client.post(f"/api/projects/{pid}/direct", json={"mode": "local"})
+        assert resp1.status_code == 200
+        assert seen_instructions[-1] == instruction
+
+        # 显式传入新的 user_instruction 时，应更新持久化并透传
+        new_instruction = "元气俏皮灵动，多轻快点拍"
+        resp2 = client.post(
+            f"/api/projects/{pid}/direct",
+            json={"mode": "local", "user_instruction": new_instruction},
+        )
+        assert resp2.status_code == 200
+        assert seen_instructions[-1] == new_instruction
+        assert client.get(f"/api/projects/{pid}").json()["meta"]["director_instruction"] == new_instruction

@@ -194,7 +194,14 @@ def test_script_and_motion_track_roundtrip(
         GazeEvent(start=1.0, end=0.5)
 
     # ProjectState 聚合序列化
-    meta = ProjectMeta(name="测试歌切工程", mode=AudioMode.SINGING, separate_vocals=True)
+    meta = ProjectMeta(
+        name="测试歌切工程",
+        mode=AudioMode.SINGING,
+        separate_vocals=True,
+        director_instruction="偏高冷御姐，副歌轻扬嘴角不要大幅甩头",
+    )
+    assert meta.director_instruction == "偏高冷御姐，副歌轻扬嘴角不要大幅甩头"
+    assert ProjectMeta(name="默认工程").director_instruction == ""
     job = JobProgress(project_id=meta.project_id, stage="analyze", status=JobStatus.RUNNING, progress=0.5)
     state = ProjectState(
         meta=meta,

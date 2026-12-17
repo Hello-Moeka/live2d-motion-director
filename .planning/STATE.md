@@ -23,25 +23,25 @@ See: [.planning/PROJECT.md](file:///e:/OpenCode/Live2D仿真驱动/.planning/PRO
 Phase: 5 of 5 (本地 Web 工作台、音画同步录制与文档完善)
 Plan: 4 of 4 in current phase
 Status: Completed (100%)
-Last activity: 2026-12-17 — 完成长音频 LLM 流式防超时（默认 `120s` / 上限 `600s`、`stream=True` 保活、紧凑输出预算、清晰诊断）与 `POST /api/config/test-llm` 连通性测速优化
+Last activity: 2026-12-17 — 完成 5 套差异化唱歌预设（共 7 套）、乐句 5 模态语汇状态机、VTS/引擎双层防瞪眼调优及工作台滚轮缩放/空格/音量/LLM 附加导演提示词升级
 
 Progress: [██████████] 100%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时增量升级)
-- Verification summary: `uv run --no-sync pytest -v` **127 passed (21.30s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
+- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时 / 实机手感与工作台交互精修)
+- Verification summary: `uv run --no-sync pytest -v` **134 passed (20.31s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
 
 **By Phase:**
 
 | Phase | Plans | Status | Key Verification |
 |-------|-------|--------|------------------|
-| 1. 项目脚手架与 VTS 双模式通讯驱动 | 3/3 | Complete | `test_schemas` + `test_vts_*` 31 passed |
+| 1. 项目脚手架与 VTS 双模式通讯驱动 | 3/3 | Complete | `test_schemas` + `test_vts_*` 33 passed（含 `EyeOpen` 生理安全映射防瞪眼） |
 | 2. 音频处理、人声分离与台本强对齐 | 3/3 | Complete | `test_audio_*` 24 passed + RTX 3090 CUDA `faster-whisper` & 进程内 `demucs` 实测通过 |
-| 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 28 passed（含 6 项随机性机理） |
-| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 28 passed（含流式保活、降级重试与连通性测试） |
-| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 8 + `test_api` 8 + 纯音频优先 UI + LLM 测速弹窗 + 文档 |
+| 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 30 passed（7 套预设、5 模态语汇状态机、睁眼 `≤0.90` 防瞪眼、6 项随机性机理） |
+| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 29 passed（流式保活、7 套预设、高优先级附加提示词与连通性测速） |
+| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 9 + `test_api` 9 + 滚轮缩放/空格/音量/附加提示词/7 预设分组 UI + 文档 |
 
 ## Accumulated Context
 
@@ -74,5 +74,5 @@ None.
 ## Session Continuity
 
 Last session: 2026-12-17
-Stopped at: 完成长音频 LLM 流式保活防超时、连通性测速优化、文档同步与 Git 提交
+Stopped at: 完成 7 套预设/防瞪眼/乐句多模态语汇与滚轮缩放/空格/音量/LLM 附加提示词升级及 Git 提交
 Resume file: None

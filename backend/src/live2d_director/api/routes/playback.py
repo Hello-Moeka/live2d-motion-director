@@ -9,6 +9,7 @@ from live2d_director.api.models import (
     PlaybackSeekRequest,
     PlaybackSettingsRequest,
     PlaybackStateResponse,
+    PlaybackVolumeRequest,
 )
 from live2d_director.api.runtime import DirectorRuntime
 
@@ -59,3 +60,10 @@ async def update_playback_settings(
     body: PlaybackSettingsRequest, request: Request
 ) -> PlaybackStateResponse:
     return await _runtime(request).update_playback_settings(body)
+
+
+@router.post("/volume", response_model=PlaybackStateResponse)
+async def set_playback_volume(
+    body: PlaybackVolumeRequest, request: Request
+) -> PlaybackStateResponse:
+    return await _runtime(request).set_playback_volume(body.volume)

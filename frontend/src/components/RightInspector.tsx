@@ -654,43 +654,71 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
         ) : (
           <>
-            {/* 4 套风格预设卡片 */}
-            <div>
-              <div className="mb-2 flex items-center justify-between">
+            {/* 分组表演风格预设卡片（唱歌版本 + 演说版本） */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-slate-300">表演风格预设</span>
-                <span className="text-[10px] text-studio-muted">点击一键应用并重算</span>
+                <span className="text-[10px] text-studio-muted">点击一键应用并秒级重算</span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                {presets.map((preset) => {
-                  const active = style.preset === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() =>
-                        onStyleChange({
-                          ...preset.style,
-                          seed: style.seed,
-                        })
-                      }
-                      className={`group relative overflow-hidden rounded-lg border p-2.5 text-left transition ${
-                        active
-                          ? 'border-sky-400/70 bg-studio-elevated shadow-sm'
-                          : 'border-studio-border bg-[#0c1019] hover:border-slate-500'
-                      }`}
-                    >
-                      <span
-                        className="absolute inset-x-0 top-0 h-0.5"
-                        style={{ backgroundColor: preset.accent_color }}
-                      />
-                      <div className="text-xs font-semibold text-slate-100">{preset.name}</div>
-                      <div className="mt-0.5 text-[10px] text-studio-muted leading-tight">
-                        {preset.subtitle}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+
+              {(
+                [
+                  {
+                    mode: 'singing' as const,
+                    items: presets.filter((p) => p.recommended_mode === 'singing'),
+                    title: (n: number) => `唱歌版本（${n} 套可选）`,
+                    badgeClass: 'text-fuchsia-300',
+                  },
+                  {
+                    mode: 'speech' as const,
+                    items: presets.filter((p) => p.recommended_mode === 'speech'),
+                    title: (n: number) => `演说版本（${n} 套）`,
+                    badgeClass: 'text-sky-300',
+                  },
+                ] as const
+              )
+                .filter((group) => group.items.length > 0)
+                .map((group) => (
+                  <div key={group.mode} className="space-y-1.5">
+                    <div className={`text-[10px] font-semibold tracking-wide ${group.badgeClass}`}>
+                      {group.title(group.items.length)}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {group.items.map((preset) => {
+                        const active = style.preset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            title={preset.description}
+                            onClick={() =>
+                              onStyleChange({
+                                ...preset.style,
+                                seed: style.seed,
+                              })
+                            }
+                            className={`group relative overflow-hidden rounded-lg border p-2 text-left transition ${
+                              active
+                                ? 'border-sky-400/80 bg-studio-elevated shadow-sm ring-1 ring-sky-400/30'
+                                : 'border-studio-border bg-[#0c1019] hover:border-slate-500'
+                            }`}
+                          >
+                            <span
+                              className="absolute inset-x-0 top-0 h-0.5"
+                              style={{ backgroundColor: preset.accent_color }}
+                            />
+                            <div className="text-[11px] font-semibold text-slate-100 leading-snug">
+                              {preset.name}
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-studio-muted leading-tight">
+                              {preset.subtitle}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
             </div>
 
             {/* 细粒度物理与仿生滑块 */}

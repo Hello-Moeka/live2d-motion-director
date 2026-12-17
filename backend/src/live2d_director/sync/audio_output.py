@@ -32,6 +32,11 @@ class AudioClockBackend(Protocol):
     @property
     def clock_mode(self) -> ClockMode: ...
 
+    @property
+    def volume(self) -> float: ...
+
+    def set_volume(self, volume: float) -> float: ...
+
     def load(self, audio_path: str | Path | None, duration: float) -> None: ...
 
     def play(self, start_time: float = 0.0) -> None: ...
@@ -73,6 +78,7 @@ class MonotonicAudioClock:
         self._anchor_mono: float = 0.0
         self._anchor_pos: float = 0.0
         self._paused_pos: float = 0.0
+        self._volume: float = 1.0
 
     @property
     def is_playing(self) -> bool:
@@ -81,6 +87,15 @@ class MonotonicAudioClock:
     @property
     def clock_mode(self) -> ClockMode:
         return self._mode
+
+    @property
+    def volume(self) -> float:
+        return self._volume
+
+    def set_volume(self, volume: float) -> float:
+        """设置播放输出音量倍率 [0.0, 1.0]，播放期间实时生效。"""
+        self._volume = max(0.0, min(1.0, float(volume)))
+        return self._volume
 
     def load(self, audio_path: str | Path | None, duration: float) -> None:
         _ = audio_path
@@ -188,6 +203,28 @@ class SoundDeviceAudioPlayer(MonotonicAudioClock):
             logger.warning("读取本地音频失败（%s），将退化为纯单调时钟模式: %s", path, exc)
             self._samples = None
 
+    def _fill_audio_buffer(self, outdata: np.ndarray, frames: int) -> None:
+        """按当前实时 ``self._volume`` 增益将音频样本写入输出缓冲区（零重启即时生效）。"""
+        if self._samples is None:
+            outdata[:frames].fill(0.0)
+            return
+        total_samples = len(self._samples)
+        end_idx = min(self._cursor_sample + frames, total_samples)
+        chunk_len = max(0, end_idx - self._cursor_sample)
+        gain = self._volume
+        if chunk_len > 0:
+            if gain <= 0.0:
+                outdata[:chunk_len].fill(0.0)
+            else:
+                np.multiply(
+                    self._samples[self._cursor_sample : end_idx],
+                    np.float32(gain),
+                    out=outdata[:chunk_len],
+                )
+        if chunk_len < frames:
+            outdata[chunk_len:frames].fill(0.0)
+        self._cursor_sample = end_idx
+
     def play(self, start_time: float = 0.0) -> None:
         self._close_stream()
         super().play(start_time)
@@ -200,7 +237,6 @@ class SoundDeviceAudioPlayer(MonotonicAudioClock):
 
             total_samples, channels = self._samples.shape
             self._cursor_sample = max(0, min(total_samples, int(round(start_time * self._sample_rate))))
-            samples = self._samples
 
             def _audio_callback(
                 outdata: np.ndarray,
@@ -211,13 +247,7 @@ class SoundDeviceAudioPlayer(MonotonicAudioClock):
                 _ = time_info
                 if status:
                     logger.debug("sounddevice 输出状态告警: %s", status)
-                end_idx = min(self._cursor_sample + frames, total_samples)
-                chunk_len = max(0, end_idx - self._cursor_sample)
-                if chunk_len > 0:
-                    outdata[:chunk_len] = samples[self._cursor_sample : end_idx]
-                if chunk_len < frames:
-                    outdata[chunk_len:].fill(0.0)
-                self._cursor_sample = end_idx
+                self._fill_audio_buffer(outdata, frames)
 
             self._stream = sd.OutputStream(
                 samplerate=self._sample_rate,

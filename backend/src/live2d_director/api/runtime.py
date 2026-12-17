@@ -156,88 +156,103 @@ def _build_style_controls(**kwargs: Any) -> StyleControls:
     return StyleControls(**filtered)
 
 
+_PRESET_UI_META: dict[str, tuple[str, str]] = {
+    "natural_cover_singing": ("克制真人 · 留白坐唱", "#2dd4bf"),
+    "idol_fresh_singing": ("轻盈俏皮 · 灵动点拍", "#38bdf8"),
+    "energetic_singing": ("舞台活力 · 多语汇切换", "#f472b6"),
+    "ballad_singing": ("深情舒缓 · 呼吸沉浸", "#818cf8"),
+    "cool_stage_singing": ("慵懒酷感 · 侧颜张力", "#a78bfa"),
+    "natural_speech": ("真实交流 · 去人机感", "#34d399"),
+    "passionate_speech": ("强重音 · 饱满肢体张力", "#fb923c"),
+}
+
+
 def build_style_presets() -> list[StylePresetInfo]:
-    """返回 4 套开箱即用的高质量表演风格预设。"""
+    """动态返回 `motion.presets.list_presets()` 的全部表演风格预设（兼容回退）。
+
+    每个预设默认给出中性 1.0x 滑块倍率（amplitude=1.0, energy=0.7, groove=0.7,
+    blink_rate=1.0, gaze_activity=0.7, lipsync_gain=1.0, smoothing=0.5），
+    以忠实还原该预设精心调校的物理手感，避免与 MotionPreset 基础幅值二次叠加放大。
+    """
+    list_presets_fn = _try_import_attr("live2d_director.motion.presets", "list_presets")
+    if callable(list_presets_fn):
+        try:
+            motion_presets = list_presets_fn()
+            if motion_presets:
+                result: list[StylePresetInfo] = []
+                for mp in motion_presets:
+                    preset_id = str(getattr(mp, "name", ""))
+                    display_name = str(getattr(mp, "display_name", preset_id))
+                    description = str(getattr(mp, "description", ""))
+                    rec_raw = str(getattr(mp, "recommended_mode", "speech"))
+                    rec_mode = AudioMode.SINGING if rec_raw == "singing" else AudioMode.SPEECH
+                    subtitle, accent = _PRESET_UI_META.get(
+                        preset_id,
+                        ("唱歌多模态律动" if rec_mode == AudioMode.SINGING else "演说自然交流", "#38bdf8"),
+                    )
+                    randomness = float(getattr(mp, "randomness", 0.5))
+                    result.append(
+                        StylePresetInfo(
+                            id=preset_id,
+                            name=display_name,
+                            subtitle=subtitle,
+                            description=description,
+                            recommended_mode=rec_mode,
+                            accent_color=accent,
+                            style=_build_style_controls(
+                                preset=preset_id,
+                                amplitude=1.0,
+                                energy=0.7,
+                                groove=0.7,
+                                blink_rate=1.0,
+                                gaze_activity=0.7,
+                                lipsync_gain=1.0,
+                                smoothing=0.5,
+                                randomness=max(0.0, min(1.0, randomness)),
+                                seed=42,
+                            ),
+                        )
+                    )
+                return result
+        except Exception:
+            pass
+
     return [
         StylePresetInfo(
             id="energetic_singing",
-            name="元气偶像唱歌",
-            subtitle="鲜明律动 · 舞台感染力",
-            description="强节拍 8 字律动、灵动眨眼与微笑高音挑眉，适合偶像曲、流行快歌与高能副歌。",
+            name="元气偶像 · 舞台活力版",
+            subtitle="舞台活力 · 多语汇切换",
+            description="明快节拍律动与多乐句动作语汇切换，适合偶像曲与流行快歌。",
             recommended_mode=AudioMode.SINGING,
             accent_color="#f472b6",
-            style=_build_style_controls(
-                preset="energetic_singing",
-                amplitude=1.25,
-                energy=1.05,
-                groove=1.35,
-                blink_rate=1.15,
-                gaze_activity=0.95,
-                lipsync_gain=1.1,
-                smoothing=0.38,
-                randomness=0.58,
-                seed=42,
-            ),
+            style=_build_style_controls(preset="energetic_singing", randomness=0.55, seed=42),
         ),
         StylePresetInfo(
             id="ballad_singing",
-            name="抒情慢歌",
+            name="抒情慢歌 · 柔缓沉浸版",
             subtitle="深情舒缓 · 呼吸沉浸",
-            description="柔和阻尼与长音深情闭眼，呼吸起伏细腻克制，突出情感张力与眼神叙事感。",
+            description="柔和阻尼与长音深情闭眼，呼吸起伏细腻克制。",
             recommended_mode=AudioMode.SINGING,
-            accent_color="#38bdf8",
-            style=_build_style_controls(
-                preset="ballad_singing",
-                amplitude=0.82,
-                energy=0.62,
-                groove=0.72,
-                blink_rate=0.82,
-                gaze_activity=0.52,
-                lipsync_gain=0.95,
-                smoothing=0.72,
-                randomness=0.45,
-                seed=42,
-            ),
+            accent_color="#818cf8",
+            style=_build_style_controls(preset="ballad_singing", randomness=0.45, seed=42),
         ),
         StylePresetInfo(
             id="natural_speech",
             name="自然杂谈演说",
             subtitle="真实交流 · 去人机感",
-            description="强化面向镜头的 VOR 眼神交流、语段重音轻点头与微歪头思考，贴近真人日常杂谈。",
+            description="强化面向镜头的 VOR 眼神交流、语段重音轻点头与微歪头思考。",
             recommended_mode=AudioMode.SPEECH,
             accent_color="#34d399",
-            style=_build_style_controls(
-                preset="natural_speech",
-                amplitude=0.95,
-                energy=0.72,
-                groove=0.55,
-                blink_rate=1.0,
-                gaze_activity=0.82,
-                lipsync_gain=1.0,
-                smoothing=0.52,
-                randomness=0.55,
-                seed=42,
-            ),
+            style=_build_style_controls(preset="natural_speech", randomness=0.55, seed=42),
         ),
         StylePresetInfo(
             id="passionate_speech",
             name="激情演讲",
             subtitle="强重音 · 饱满肢体张力",
-            description="加大头部强调点头、前倾气势与眉毛情绪张力，适合热血解说、发布会演说与高燃独白。",
+            description="加大头部强调点头、前倾气势与眉毛情绪张力。",
             recommended_mode=AudioMode.SPEECH,
             accent_color="#fb923c",
-            style=_build_style_controls(
-                preset="passionate_speech",
-                amplitude=1.3,
-                energy=1.15,
-                groove=0.85,
-                blink_rate=1.08,
-                gaze_activity=0.92,
-                lipsync_gain=1.12,
-                smoothing=0.35,
-                randomness=0.62,
-                seed=42,
-            ),
+            style=_build_style_controls(preset="passionate_speech", randomness=0.6, seed=42),
         ),
     ]
 
@@ -295,8 +310,19 @@ class DirectorRuntime:
         self._playback = PlaybackStateResponse(
             state="stopped",
             av_offset_ms=self.settings.audio_offset_ms,
+            volume=1.0,
             countdown_seconds=self.settings.countdown_seconds,
         )
+        self._sync_engine: Any | None = None
+        SyncPlaybackEngine = _try_import_attr("live2d_director.sync.player", "SyncPlaybackEngine")
+        if SyncPlaybackEngine is not None:
+            try:
+                self._sync_engine = SyncPlaybackEngine(
+                    av_offset_ms=self.settings.audio_offset_ms,
+                    countdown_seconds=self.settings.countdown_seconds,
+                )
+            except Exception:
+                self._sync_engine = None
         self._playback_task: asyncio.Task[Any] | None = None
         self._playback_lock = asyncio.Lock()
         self._playback_track: MotionTrack | None = None
@@ -1540,6 +1566,7 @@ class DirectorRuntime:
         *,
         mode: Literal["local", "llm", "hybrid"] = "local",
         preset: str | None = None,
+        user_instruction: str | None = None,
     ) -> ScriptUpdateResponse:
         meta = self.store.get_project_meta(project_id)
         if meta is None:
@@ -1548,6 +1575,13 @@ class DirectorRuntime:
         if analysis is None:
             raise ValueError("请先执行音频分析后再生成导演剧本")
 
+        # 持久化并解析附加导演提示词（未显式传入则读取工程已保存提示词）
+        if user_instruction is not None:
+            meta = self.store.update_project_meta(project_id, director_instruction=user_instruction)
+            resolved_instruction = user_instruction.strip()
+        else:
+            resolved_instruction = str(getattr(meta, "director_instruction", "") or "").strip()
+
         existing_script = self.store.load_script(project_id)
         preset_map = {p.id: p.style for p in build_style_presets()}
         if preset and preset in preset_map:
@@ -1555,7 +1589,11 @@ class DirectorRuntime:
         elif existing_script is not None:
             style = existing_script.style.model_copy(deep=True)
         else:
-            default_preset = "energetic_singing" if analysis.mode == AudioMode.SINGING else "natural_speech"
+            default_preset = (
+                "natural_cover_singing"
+                if (analysis.mode == AudioMode.SINGING and "natural_cover_singing" in preset_map)
+                else ("energetic_singing" if analysis.mode == AudioMode.SINGING else "natural_speech")
+            )
             style = preset_map[default_preset].model_copy(deep=True)
 
         t0 = time.perf_counter()
@@ -1568,6 +1606,7 @@ class DirectorRuntime:
                 analysis=analysis,
                 mode=mode,
                 style=style,
+                user_instruction=resolved_instruction,
             )
         else:
             if mode in ("llm", "hybrid") and not self.settings.llm_api_key:
@@ -1593,6 +1632,7 @@ class DirectorRuntime:
         analysis: AudioAnalysisResult,
         mode: str,
         style: StyleControls,
+        user_instruction: str = "",
     ) -> tuple[PerformanceScript, str | None]:
         sig = inspect.signature(service_cls.__init__)
         init_kwargs: dict[str, Any] = {}
@@ -1601,12 +1641,18 @@ class DirectorRuntime:
         service = service_cls(**init_kwargs)
         gen_meta_fn = getattr(service, "generate_script_with_metadata", None)
         if callable(gen_meta_fn):
-            res = gen_meta_fn(
-                analysis,
-                mode=mode,
-                capabilities=self._vts_capabilities,
-                style_override=style,
+            gm_sig = inspect.signature(gen_meta_fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in gm_sig.parameters.values()
             )
+            gm_kwargs: dict[str, Any] = {
+                "mode": mode,
+                "capabilities": self._vts_capabilities,
+                "style_override": style,
+            }
+            if "user_instruction" in gm_sig.parameters or has_var_kw:
+                gm_kwargs["user_instruction"] = user_instruction
+            res = gen_meta_fn(analysis, **gm_kwargs)
             if inspect.isawaitable(res):
                 res = await res
             script_obj = getattr(res, "script", res)
@@ -1634,6 +1680,8 @@ class DirectorRuntime:
             kwargs["style_override"] = style
         elif "style" in g_sig.parameters:
             kwargs["style"] = style
+        if "user_instruction" in g_sig.parameters:
+            kwargs["user_instruction"] = user_instruction
 
         result = gen_fn(**kwargs)
         if inspect.isawaitable(result):
@@ -2092,6 +2140,7 @@ class DirectorRuntime:
                 loop_start=round(loop_start, 4),
                 loop_end=round(loop_end, 4),
                 av_offset_ms=av_offset,
+                volume=self._playback.volume,
                 countdown_seconds=countdown_sec,
                 countdown_remaining=round(countdown_sec, 3) if (req.recording_mode and countdown_sec > 0.0) else 0.0,
                 recording_mode=req.recording_mode,
@@ -2192,6 +2241,10 @@ class DirectorRuntime:
                         )
                     except KeyError:
                         pass
+            if req.volume is not None:
+                clamped_vol = max(0.0, min(1.0, float(req.volume)))
+                updates["volume"] = clamped_vol
+                self._apply_sync_engine_volume(clamped_vol)
             if req.is_looping is not None:
                 updates["is_looping"] = req.is_looping
             if req.loop_start is not None:
@@ -2209,6 +2262,24 @@ class DirectorRuntime:
                 self._playback = self._playback.model_copy(update=updates)
                 self._persist_runtime_config()
                 await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+            return self.get_playback_state()
+
+    def _apply_sync_engine_volume(self, volume: float) -> float:
+        clamped = max(0.0, min(1.0, float(volume)))
+        if self._sync_engine is not None:
+            set_vol = getattr(self._sync_engine, "set_volume", None)
+            if callable(set_vol):
+                try:
+                    return float(set_vol(clamped))
+                except Exception:
+                    pass
+        return clamped
+
+    async def set_playback_volume(self, volume: float) -> PlaybackStateResponse:
+        async with self._playback_lock:
+            applied = self._apply_sync_engine_volume(volume)
+            self._playback = self._playback.model_copy(update={"volume": round(applied, 4)})
+            await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
 
     async def _cancel_playback_task_unlocked(self) -> None:

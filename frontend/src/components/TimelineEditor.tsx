@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Eye,
@@ -86,9 +86,53 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const dragRef = useRef<DragOperation | null>(null);
   const scriptRef = useRef(script);
   scriptRef.current = script;
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const pendingZoomAnchorRef = useRef<{ anchorTime: number; cursorOffsetX: number } | null>(null);
 
   const duration = Math.max(analysis?.duration ?? script?.duration ?? 0, 1);
   const timelineWidth = Math.max(820, Math.ceil(duration * pxPerSec) + 48);
+
+  // 非被动滚轮监听：悬停滚轮以光标时间为锚点平滑缩放，Shift + 滚轮横向平移
+  const hasAnalysis = Boolean(analysis);
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !hasAnalysis) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.shiftKey) {
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        container.scrollLeft += delta;
+        return;
+      }
+      if (Math.abs(e.deltaY) < 0.01) return;
+      const rect = container.getBoundingClientRect();
+      const cursorOffsetX = Math.max(0, e.clientX - rect.left);
+      const currentPx = pxPerSecRef.current;
+      const anchorTime = (container.scrollLeft + cursorOffsetX) / currentPx;
+      const zoomFactor = Math.exp(-e.deltaY * 0.0016);
+      const nextPx = Math.max(30, Math.min(320, Math.round(currentPx * zoomFactor * 10) / 10));
+      if (Math.abs(nextPx - currentPx) < 0.05) return;
+
+      pendingZoomAnchorRef.current = { anchorTime, cursorOffsetX };
+      pxPerSecRef.current = nextPx;
+      setPxPerSec(nextPx);
+    };
+
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleWheel);
+    };
+  }, [hasAnalysis]);
+
+  useLayoutEffect(() => {
+    const pending = pendingZoomAnchorRef.current;
+    const container = scrollRef.current;
+    if (!pending || !container) return;
+    pendingZoomAnchorRef.current = null;
+    container.scrollLeft = Math.max(0, pending.anchorTime * pxPerSec - pending.cursorOffsetX);
+  }, [pxPerSec]);
 
   const timeToX = (t: number) => Math.max(0, t * pxPerSec);
   const xToTime = (x: number) => Math.max(0, Math.min(duration, x / pxPerSec));
@@ -542,17 +586,18 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <input
               type="range"
               min={30}
-              max={280}
+              max={320}
               step={5}
-              value={pxPerSec}
+              value={Math.round(pxPerSec)}
               onChange={(e) => setPxPerSec(Number(e.target.value))}
               className="studio-slider w-20"
+              title="时间轴缩放（悬停滚轮缩放，Shift+滚轮横向平移）"
             />
             <button
               type="button"
-              onClick={() => setPxPerSec((v) => Math.min(280, Math.round(v * 1.25)))}
+              onClick={() => setPxPerSec((v) => Math.min(320, Math.round(v * 1.25)))}
               className="rounded p-1 text-slate-400 hover:bg-studio-elevated hover:text-slate-100"
-              title="放大时间轴"
+              title="放大时间轴（悬停滚轮）"
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from live2d_director.motion.eyes import EyeEngine
-from live2d_director.motion.presets import get_preset
+from live2d_director.motion.presets import PRESETS, get_preset
 from live2d_director.schemas.audio import AcousticFrames, AudioAnalysisResult, AudioMode
 from live2d_director.schemas.script import (
     GazeEvent,
@@ -92,10 +92,11 @@ class TestEyeEngine:
         idx_min_l = int(np.argmin(seg_l))
         idx_min_r = int(np.argmin(seg_r))
         assert seg_l[idx_min_l] < 0.15
-        # 闭眼段帧数应明显短于睁回段帧数
-        close_frames = idx_min_l - int(np.argmax(seg_l[: idx_min_l + 1] < 0.85))
+        # 闭眼段帧数应明显短于睁回段帧数（按实际放松睁眼基线相对阈值测量）
+        baseline = float(np.percentile(seg_l, 95))
+        close_frames = idx_min_l - int(np.argmax(seg_l[: idx_min_l + 1] < baseline * 0.88))
         post = seg_l[idx_min_l:]
-        open_frames = int(np.argmax(post > 0.80))
+        open_frames = int(np.argmax(post > baseline * 0.85))
         assert open_frames > close_frames
         # 左右眼最低点有轻微时差或幅值差（绝不机械完全一致）
         assert not np.allclose(seg_l, seg_r)
@@ -202,3 +203,45 @@ class TestEyeEngine:
         # 4. GazeEvent UP_RIGHT 期间视线朝右上方移动
         assert float(np.mean(out_neutral.eye_left_x[40:80])) > 0.35
         assert float(np.mean(out_neutral.eye_left_y[40:80])) > 0.25
+
+    def test_eye_open_ceiling_prevents_wide_eyed_glare(self) -> None:
+        """所有 7 套预设在正常与惊讶状态下睁眼上限均严格 <= 0.90 防瞪眼，酷飒预设眼神更慵懒克制。"""
+        duration = 8.0
+        n = int(duration * 60)
+        zeros = np.zeros(n, dtype=np.float64)
+        neutral_smile = np.full(n, 0.50, dtype=np.float64)
+        surprise = np.ones(n, dtype=np.float64)
+
+        resting_q90: dict[str, float] = {}
+        for name, preset in PRESETS.items():
+            mode = AudioMode.SINGING if preset.recommended_mode == "singing" else AudioMode.SPEECH
+            analysis = _blank_analysis(duration, mode)
+            script = PerformanceScript(
+                mode=mode,
+                duration=duration,
+                style=StyleControls(preset=name, seed=42),
+            )
+            out_normal = EyeEngine().synthesize(
+                analysis, script, preset, zeros, zeros, neutral_smile, n, seed=42
+            )
+            out_surprised = EyeEngine().synthesize(
+                analysis,
+                script,
+                preset,
+                zeros,
+                zeros,
+                neutral_smile,
+                n,
+                emotion_surprise=surprise,
+                seed=42,
+            )
+
+            assert float(np.max(out_normal.eye_open_left)) <= 0.90
+            assert float(np.max(out_normal.eye_open_right)) <= 0.90
+            assert float(np.max(out_surprised.eye_open_left)) <= 0.90
+            assert float(np.max(out_surprised.eye_open_right)) <= 0.90
+            resting_q90[name] = float(np.percentile(out_normal.eye_open_left, 90))
+
+        # 酷飒御姐预设（eye_open_ceiling=0.75）明显比元气偶像（0.83–0.84）更慵懒沉稳
+        assert resting_q90["cool_stage_singing"] < 0.79
+        assert resting_q90["cool_stage_singing"] < resting_q90["idol_fresh_singing"] - 0.04

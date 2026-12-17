@@ -131,6 +131,7 @@ export const api = {
       name: string;
       mode: AudioMode;
       script_text: string;
+      director_instruction: string;
       separate_vocals: boolean;
       driver_mode: VTSDriverMode;
       audio_offset_ms: number;
@@ -160,10 +161,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  directProject: (projectId: string, mode: 'local' | 'llm' | 'hybrid', preset?: string) =>
+  directProject: (
+    projectId: string,
+    mode: 'local' | 'llm' | 'hybrid',
+    preset?: string,
+    user_instruction?: string,
+  ) =>
     requestJson<ScriptUpdateResponse>(`/api/projects/${projectId}/direct`, {
       method: 'POST',
-      body: JSON.stringify({ mode, preset }),
+      body: JSON.stringify({ mode, preset, user_instruction }),
     }),
   updateScript: (projectId: string, script: PerformanceScript) =>
     requestJson<ScriptUpdateResponse>(`/api/projects/${projectId}/script`, {
@@ -208,6 +214,7 @@ export const api = {
     }),
   updatePlaybackSettings: (payload: {
     av_offset_ms?: number;
+    volume?: number;
     is_looping?: boolean;
     loop_start?: number;
     loop_end?: number;
@@ -217,6 +224,11 @@ export const api = {
     requestJson<PlaybackState>('/api/playback/settings', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  setVolume: (volume: number) =>
+    requestJson<PlaybackState>('/api/playback/volume', {
+      method: 'POST',
+      body: JSON.stringify({ volume }),
     }),
 };
 

@@ -115,10 +115,14 @@ class ProjectStore:
         name: str,
         mode: AudioMode = AudioMode.SPEECH,
         script_text: str = "",
+        director_instruction: str = "",
         separate_vocals: bool = False,
         driver_mode: VTSDriverMode = VTSDriverMode.STANDARD,
     ) -> ProjectMeta:
         """创建新工程目录并写入 `meta.json`。"""
+        extra: dict[str, Any] = {}
+        if "director_instruction" in ProjectMeta.model_fields:
+            extra["director_instruction"] = director_instruction
         meta = ProjectMeta(
             name=name.strip(),
             mode=mode,
@@ -126,6 +130,7 @@ class ProjectStore:
             separate_vocals=separate_vocals,
             driver_mode=driver_mode,
             audio_offset_ms=self.settings.audio_offset_ms,
+            **extra,
         )
         pdir = self.project_dir(meta.project_id)
         (pdir / "audio").mkdir(parents=True, exist_ok=True)
@@ -147,7 +152,8 @@ class ProjectStore:
         meta = self.get_project_meta(project_id)
         if meta is None:
             raise KeyError(f"工程不存在: {project_id}")
-        filtered = {k: v for k, v in updates.items() if v is not None}
+        valid_fields = set(ProjectMeta.model_fields.keys())
+        filtered = {k: v for k, v in updates.items() if v is not None and k in valid_fields}
         filtered["updated_at"] = datetime.now(UTC)
         updated = meta.model_copy(update=filtered)
         _atomic_write_text(self._meta_path(project_id), updated.model_dump_json(indent=2))

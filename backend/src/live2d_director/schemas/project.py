@@ -50,6 +50,9 @@ class ProjectMeta(BaseModel):
     audio_filename: str | None = Field(default=None)
     audio_path: str | None = Field(default=None)
     script_text: str = Field(default="")
+    director_instruction: str = Field(
+        default="", description="用户附加 LLM 导演提示词/人设风格要求"
+    )
     separate_vocals: bool = Field(default=False)
     driver_mode: VTSDriverMode = Field(default=VTSDriverMode.STANDARD)
     audio_offset_ms: float = Field(default=0.0, ge=-2000.0, le=2000.0)

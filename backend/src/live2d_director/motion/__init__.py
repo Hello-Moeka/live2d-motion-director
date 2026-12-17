@@ -23,6 +23,7 @@ from live2d_director.motion.lipsync import LipSyncOutput, LipSyncSynthesizer
 from live2d_director.motion.presets import (
     DEFAULT_PRESET_NAME,
     PRESETS,
+    SINGING_MOTIF_NAMES,
     MotionPreset,
     apply_style_controls,
     get_preset,
@@ -32,6 +33,7 @@ from live2d_director.motion.presets import (
 __all__ = [
     "DEFAULT_PRESET_NAME",
     "PRESETS",
+    "SINGING_MOTIF_NAMES",
     "BlinkRecord",
     "BreathOscillator",
     "BreathOutput",

@@ -152,39 +152,41 @@ class EyeEngine:
             rng=rng,
         )
 
-        # 5. 计算睁眼上限：笑眼压低 + 惊讶微瞪大 + 有机微波动 + 动态左右眼睁合非对称
+        # 5. 计算睁眼上限：以 preset.eye_open_ceiling 为自然放松基准（0.74–0.84），
+        #    笑眼压低 + 惊讶仅轻柔微亮（+0.06）+ 极柔和微波动（±0.02），严格硬顶 <= 0.90 杜绝瞪眼
         eye_micro = PerlinNoise1D(s_micro).fbm(times, base_freq=0.32, octaves=2)
         smile_excess = np.clip((mouth_smile - 0.50) * 2.0, 0.0, 1.0)
         squint_from_smile = preset.smile_eye_squint * smile_excess
 
-        base_ceiling = 0.94 + 0.03 * (0.4 + 0.6 * rand) * eye_micro - squint_from_smile
+        ceiling_base = float(np.clip(preset.eye_open_ceiling, 0.70, 0.86))
+        base_ceiling = ceiling_base + 0.02 * (0.4 + 0.6 * rand) * eye_micro - squint_from_smile
         if emotion_surprise is not None and len(emotion_surprise) == num_frames:
-            base_ceiling = base_ceiling + 0.12 * emotion_surprise
-        base_ceiling = np.clip(base_ceiling, 0.55, 1.0)
+            base_ceiling = base_ceiling + 0.06 * emotion_surprise
+        base_ceiling = np.clip(base_ceiling, 0.48, 0.89)
 
         # 缓慢随机演变的左右眼睑微差（randomness=0 时趋于对称，随 randomness 柔和增强）
         if rand > 0.0:
             lr_eye_asym = OrnsteinUhlenbeckProcess(
-                tau_s=13.0, sigma=0.036 * rand, seed=s_asym
+                tau_s=13.0, sigma=0.032 * rand, seed=s_asym
             ).generate(num_frames, fps=fps)
         else:
             lr_eye_asym = np.zeros(num_frames, dtype=np.float64)
 
-        # 叠加唱歌闭眼/深情半眯眼（压低睁眼目标至 0.04~0.50）
+        # 叠加唱歌闭眼/深情半眯眼，并严格限制双目睁眼上限绝不超过 0.90
         open_target_l = np.clip(
             (base_ceiling + 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
             0.0,
-            1.0,
+            0.90,
         )
         open_target_r = np.clip(
             (base_ceiling - 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
             0.0,
-            1.0,
+            0.90,
         )
 
         # 与眨眼闭合深度融合（眨眼乘性压低当前睁眼值）
-        eye_open_left = np.clip(open_target_l * (1.0 - blink_left), 0.0, 1.0)
-        eye_open_right = np.clip(open_target_r * (1.0 - blink_right), 0.0, 1.0)
+        eye_open_left = np.clip(open_target_l * (1.0 - blink_left), 0.0, 0.90)
+        eye_open_right = np.clip(open_target_r * (1.0 - blink_right), 0.0, 0.90)
 
         # 6. 生成视线轨迹：GazeEvent 快速扫视（~45ms）+ 微扫视 + 凝视漂移 + 1/f 微震颤 + 反向 VOR 补偿
         eye_left_x, eye_left_y, eye_right_x, eye_right_y = self._synthesize_gaze_and_vor(

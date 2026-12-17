@@ -121,6 +121,7 @@ class PlaybackStatus(BaseModel):
     motion_time: float = Field(default=0.0, description="叠加 av_offset_ms 后的有效动作采样时刻（秒）")
     duration: float = Field(default=0.0, ge=0.0)
     fps: int = Field(default=60, gt=0)
+    volume: float = Field(default=1.0, ge=0.0, le=1.0, description="当前播放输出音量 [0.0, 1.0]")
     av_offset_ms: float = Field(default=0.0, ge=-2000.0, le=2000.0)
     loop_enabled: bool = Field(default=False)
     loop_start: float | None = Field(default=None, ge=0.0)
@@ -232,6 +233,7 @@ class SyncPlaybackEngine:
         countdown_callback: Callable[[float, int], Any] | None = None,
         audio_backend: AudioClockBackend | None = None,
         clock_mode: ClockMode = ClockMode.MONOTONIC,
+        volume: float = 1.0,
         av_offset_ms: float = 0.0,
         countdown_seconds: float = 3.0,
         ease_in_duration_sec: float = 0.45,
@@ -249,7 +251,9 @@ class SyncPlaybackEngine:
 
         self._clock = clock_fn or time.perf_counter
         self._clock_mode = clock_mode
+        self._volume = self._clamp_volume(volume)
         self._audio_backend: AudioClockBackend = audio_backend or self._create_audio_backend(clock_mode)
+        self._audio_backend.set_volume(self._volume)
 
         self._av_offset_ms = self._clamp_offset(av_offset_ms)
         self._default_countdown_sec = max(0.0, min(10.0, float(countdown_seconds)))
@@ -302,6 +306,10 @@ class SyncPlaybackEngine:
     def _clamp_offset(offset_ms: float) -> float:
         return max(-2000.0, min(2000.0, float(offset_ms)))
 
+    @staticmethod
+    def _clamp_volume(volume: float) -> float:
+        return max(0.0, min(1.0, float(volume)))
+
     # ------------------------------------------------------------------
     # 属性与状态快照
     # ------------------------------------------------------------------
@@ -317,6 +325,10 @@ class SyncPlaybackEngine:
     @property
     def av_offset_ms(self) -> float:
         return self._av_offset_ms
+
+    @property
+    def volume(self) -> float:
+        return self._volume
 
     @property
     def last_sent_frame(self) -> MotionFrame:
@@ -342,6 +354,7 @@ class SyncPlaybackEngine:
             motion_time=round(self._motion_time, 4),
             duration=round(duration, 4),
             fps=fps,
+            volume=round(self._volume, 4),
             av_offset_ms=round(self._av_offset_ms, 2),
             loop_enabled=self._loop_enabled,
             loop_start=self._loop_start,
@@ -415,6 +428,12 @@ class SyncPlaybackEngine:
         self._motion_time = self._current_time + self._av_offset_ms / 1000.0
         return self._av_offset_ms
 
+    def set_volume(self, volume: float) -> float:
+        """设置实时播放音量倍率 [0.0, 1.0]（播放中实时生效，无需重启）。"""
+        self._volume = self._clamp_volume(volume)
+        self._audio_backend.set_volume(self._volume)
+        return self._volume
+
     def set_clock_mode(self, mode: ClockMode) -> None:
         """切换同步时钟源（``monotonic`` / ``browser_clock`` / ``local_audio``）。"""
         self._clock_mode = mode
@@ -422,6 +441,7 @@ class SyncPlaybackEngine:
         was_playing = self._audio_backend.is_playing
         self._audio_backend.stop()
         self._audio_backend = self._create_audio_backend(mode)
+        self._audio_backend.set_volume(self._volume)
         if self._track is not None:
             self._audio_backend.load(self._audio_path, self._track.duration)
             if was_playing:

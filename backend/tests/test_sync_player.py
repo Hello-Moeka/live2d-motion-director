@@ -493,3 +493,60 @@ async def test_sync_engine_integrates_real_vts_streamer_and_mock_server() -> Non
             )
             assert any(call.get("hotkeyID") == "hk_wave" for call in server.triggered_hotkeys)
 
+
+# ---------------------------------------------------------------------------
+# 8. 实时音量控制与静音缩放测试 (#65)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_realtime_volume_control_and_audio_gain_scaling(tmp_path: Path) -> None:
+    wav_path = tmp_path / "const_tone.wav"
+    sr = 44100
+    samples = np.full((4096, 1), 0.5, dtype=np.float32)
+    sf.write(str(wav_path), samples, sr, subtype="FLOAT")
+
+    player = SoundDeviceAudioPlayer()
+    player.load(wav_path, len(samples) / sr)
+    assert player.volume == pytest.approx(1.0)
+
+    # 边界钳位 [0.0, 1.0]
+    assert player.set_volume(1.8) == pytest.approx(1.0)
+    assert player.set_volume(-0.4) == pytest.approx(0.0)
+
+    # 1.0 音量输出原始幅度 0.5
+    player.set_volume(1.0)
+    buf = np.zeros((128, 1), dtype=np.float32)
+    player._fill_audio_buffer(buf, 128)
+    assert float(np.mean(buf)) == pytest.approx(0.5, abs=1e-4)
+
+    # 播放期间实时改音量为 0.4 -> 立即缩放至 0.2（无需重启）
+    assert player.set_volume(0.4) == pytest.approx(0.4)
+    player._fill_audio_buffer(buf, 128)
+    assert float(np.mean(buf)) == pytest.approx(0.2, abs=1e-4)
+
+    # 静音 0.0 -> 全零输出
+    assert player.set_volume(0.0) == pytest.approx(0.0)
+    player._fill_audio_buffer(buf, 128)
+    assert float(np.max(np.abs(buf))) == pytest.approx(0.0, abs=1e-6)
+
+    # SyncPlaybackEngine 透传 volume / set_volume / PlaybackStatus.volume 及跨时钟模式保留
+    track = _make_linear_track(duration=0.4, fps=60)
+    engine = SyncPlaybackEngine(volume=0.8, ease_in_duration_sec=0.0, ease_out_duration_sec=0.0)
+    engine.load(track, audio_path=wav_path)
+    assert engine.volume == pytest.approx(0.8)
+    assert engine.status.volume == pytest.approx(0.8)
+
+    assert engine.set_volume(0.35) == pytest.approx(0.35)
+    assert engine.status.volume == pytest.approx(0.35)
+    assert engine._audio_backend.volume == pytest.approx(0.35)
+
+    # 切换时钟模式后音量保持不丢失
+    engine.set_clock_mode(ClockMode.BROWSER_CLOCK)
+    assert engine.volume == pytest.approx(0.35)
+    assert engine._audio_backend.volume == pytest.approx(0.35)
+    assert engine.set_volume(2.5) == pytest.approx(1.0)
+    assert engine.set_volume(-1.0) == pytest.approx(0.0)
+    assert engine.status.volume == pytest.approx(0.0)
+
+

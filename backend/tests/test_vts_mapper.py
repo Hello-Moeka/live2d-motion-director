@@ -84,13 +84,54 @@ def test_dynamic_range_normalization_and_clamping() -> None:
     assert vals_pos["FaceAngleX"] == pytest.approx(22.5)
     assert vals_pos["FaceAngleY"] == pytest.approx(40.0)
     assert vals_pos["MouthOpen"] == pytest.approx(1.5)
-    assert vals_pos["EyeOpenLeft"] == pytest.approx(1.2)
+    # EyeOpenLeft 上限 1.2 (>1.0) 受生理安全上限保护，映射到默认正常睁眼 1.0 而非瞪眼 1.2
+    assert vals_pos["EyeOpenLeft"] == pytest.approx(1.0)
 
     # 非对称负半轴测试：head_y=-1.0 应精确映射到 min=-20.0，且叠加 body_y=-1.0 仍被严格限幅
     frame_neg = MotionFrame(head_x=-1.0, body_x=-1.0, head_y=-1.0, body_y=-1.0)
     vals_neg = _to_dict(mapper.map_frame(frame_neg))
     assert vals_neg["FaceAngleX"] == pytest.approx(-45.0)
     assert vals_neg["FaceAngleY"] == pytest.approx(-20.0)
+
+
+@pytest.mark.parametrize("mode", [VTSDriverMode.STANDARD, VTSDriverMode.ENHANCED])
+def test_eye_open_physiological_safe_mapping_prevents_wide_eye(mode: VTSDriverMode) -> None:
+    """当 VTS 返回 EyeOpenLeft/Right 范围为 (0.0, 1.9, 1.0) 时，正常睁眼绝不被拉伸到瞪眼区间。"""
+    vts_eye_defaults = [
+        VTSParameterInfo(name="EyeOpenLeft", min=0.0, max=1.9, default_value=1.0),
+        VTSParameterInfo(name="EyeOpenRight", min=0.0, max=1.9, default_value=1.0),
+    ]
+    caps = VTSModelCapabilities(default_parameters=vts_eye_defaults)
+    mapper = DualModeParameterMapper(mode=mode, capabilities=caps)
+
+    # 正常睁眼 eye_open=0.82 保持在 <= 0.86，绝不放大至 0.82 * 1.9 = 1.558
+    normal_vals = _to_dict(mapper.map_frame(MotionFrame(eye_open_left=0.82, eye_open_right=0.82)))
+    assert normal_vals["EyeOpenLeft"] == pytest.approx(0.82)
+    assert normal_vals["EyeOpenRight"] == pytest.approx(0.82)
+    assert normal_vals["EyeOpenLeft"] <= 0.86
+    assert normal_vals["EyeOpenRight"] <= 0.86
+
+    # 满值 1.0 也绝不超过 1.05
+    max_vals = _to_dict(mapper.map_frame(MotionFrame(eye_open_left=1.0, eye_open_right=1.0)))
+    assert max_vals["EyeOpenLeft"] <= 1.05
+    assert max_vals["EyeOpenRight"] <= 1.05
+
+    # 完全闭眼 0.0 仍精确映射为 0.0
+    closed_vals = _to_dict(mapper.map_frame(MotionFrame(eye_open_left=0.0, eye_open_right=0.0)))
+    assert closed_vals["EyeOpenLeft"] == pytest.approx(0.0)
+    assert closed_vals["EyeOpenRight"] == pytest.approx(0.0)
+
+    # 即使 VTS 默认值高于 1.0（如 default=1.3, max=1.9），硬上限仍不超过 1.05
+    high_default_caps = VTSModelCapabilities(
+        default_parameters=[
+            VTSParameterInfo(name="EyeOpenLeft", min=0.0, max=1.9, default_value=1.3),
+            VTSParameterInfo(name="EyeOpenRight", min=0.0, max=1.5, default_value=1.2),
+        ]
+    )
+    high_mapper = DualModeParameterMapper(mode=mode, capabilities=high_default_caps)
+    high_vals = _to_dict(high_mapper.map_frame(MotionFrame(eye_open_left=1.0, eye_open_right=1.0)))
+    assert high_vals["EyeOpenLeft"] <= 1.05
+    assert high_vals["EyeOpenRight"] <= 1.05
 
 
 async def test_enhanced_mode_idempotent_registration_and_9axis_decoupling() -> None:

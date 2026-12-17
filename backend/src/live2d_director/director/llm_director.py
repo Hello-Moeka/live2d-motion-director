@@ -295,6 +295,12 @@ def build_director_messages(
     else:
         hotkey_whitelist = []
 
+    preset_choices = (
+        "natural_cover_singing|idol_fresh_singing|energetic_singing|"
+        "ballad_singing|cool_stage_singing|natural_speech|passionate_speech"
+    )
+    user_note = user_instruction.strip()
+
     system_prompt = (
         "你是资深虚拟主播 Live2D 表演导演。你的职责是根据音频分析、对齐台本/歌词、音乐段落与模型能力，"
         "编排富有生理自然感、情绪层次与镜头交流感的 JSON 表演剧本（PerformanceScript）。\n"
@@ -310,10 +316,12 @@ def build_director_messages(
         "8. 【紧凑输出预算】为加速长音频编排并防止 JSON 截断，请保持精炼："
         "情绪 emotions 8–24 段、关键动作 gestures 10–28 个、视线 gaze 6–20 段，"
         "每条 reason/note 简短不超过 12 字。\n"
-        "9. 输出 JSON 结构：\n"
+        "9. style.preset 必须取自以下 7 套预设之一（唱歌 5 套 / 演说 2 套）："
+        f"{preset_choices}。\n"
+        "10. 输出 JSON 结构：\n"
         "{\n"
         '  "summary": "中文简短导演构思",\n'
-        '  "style": {"preset": "natural_speech|passionate_speech|energetic_singing|ballad_singing", '
+        f'  "style": {{"preset": "{preset_choices}", '
         '"amplitude": 1.0, "energy": 0.7, "groove": 0.7, "blink_rate": 1.0, '
         '"gaze_activity": 0.7, "lipsync_gain": 1.0, "smoothing": 0.5, "randomness": 0.5, "seed": 42},\n'
         '  "emotions": [{"start": 0.0, "end": 2.0, "emotion": "happy", "intensity": 0.8, "reason": "开场问候"}],\n'
@@ -324,6 +332,13 @@ def build_director_messages(
         '  "hotkeys": [{"time": 0.5, "hotkey_id": "...", "label": "..."}]\n'
         "}"
     )
+    if user_note:
+        system_prompt += (
+            "\n\n【高优先级用户导演要求（人设与表演风格）】\n"
+            "用户明确指定了以下人设/表演风格要求，请在不违背上述 JSON 约束、时间边界与表情/热键白名单的前提下，"
+            "优先贴合该要求来选择 style.preset、情绪基调、动作克制/活跃程度、闭眼与眼神偏好：\n"
+            f">>> {user_note}"
+        )
 
     payload: dict[str, Any] = {
         "audio_summary": _build_acoustic_summary(analysis),
@@ -343,13 +358,21 @@ def build_director_messages(
                 for e in baseline_script.expressions[:8]
             ],
         }
-    if user_instruction.strip():
-        payload["user_director_note"] = user_instruction.strip()
+    if user_note:
+        payload["user_director_note"] = user_note
 
-    user_prompt = (
-        "请基于以下结构化素材生成完整 PerformanceScript JSON：\n"
-        f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
-    )
+    if user_note:
+        user_prompt = (
+            f"【高优先级导演附加要求】：{user_note}\n"
+            "请优先遵循以上人设与风格要求（同时严格遵守 JSON 格式与表情/热键白名单），"
+            "基于以下结构化素材生成完整 PerformanceScript JSON：\n"
+            f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+        )
+    else:
+        user_prompt = (
+            "请基于以下结构化素材生成完整 PerformanceScript JSON：\n"
+            f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+        )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},

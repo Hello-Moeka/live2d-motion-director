@@ -242,6 +242,7 @@ export interface ProjectMeta {
   audio_filename: string | null;
   audio_path: string | null;
   script_text: string;
+  director_instruction?: string;
   separate_vocals: boolean;
   driver_mode: VTSDriverMode;
   audio_offset_ms: number;
@@ -347,6 +348,7 @@ export interface PlaybackState {
   loop_start: number;
   loop_end: number;
   av_offset_ms: number;
+  volume?: number;
   countdown_seconds: number;
   countdown_remaining: number;
   recording_mode: boolean;

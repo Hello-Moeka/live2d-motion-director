@@ -143,6 +143,7 @@ class CreateProjectRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     mode: AudioMode = AudioMode.SPEECH
     script_text: str = ""
+    director_instruction: str = ""
     separate_vocals: bool = False
     driver_mode: VTSDriverMode = VTSDriverMode.STANDARD
 
@@ -153,6 +154,7 @@ class UpdateProjectRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     mode: AudioMode | None = None
     script_text: str | None = None
+    director_instruction: str | None = None
     separate_vocals: bool | None = None
     driver_mode: VTSDriverMode | None = None
     audio_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
@@ -171,6 +173,7 @@ class DirectProjectRequest(BaseModel):
 
     mode: Literal["local", "llm", "hybrid"] = "local"
     preset: str | None = None
+    user_instruction: str | None = None
 
 
 class ScriptUpdateResponse(BaseModel):
@@ -203,10 +206,17 @@ class PlaybackStateResponse(BaseModel):
     loop_start: float = 0.0
     loop_end: float = 0.0
     av_offset_ms: float = 0.0
+    volume: float = Field(default=1.0, ge=0.0, le=1.0)
     countdown_seconds: float = 3.0
     countdown_remaining: float = 0.0
     recording_mode: bool = False
     clock_mode: Literal["browser", "local_audio"] = "browser"
+
+
+class PlaybackVolumeRequest(BaseModel):
+    """实时调整播放输出音量请求体。"""
+
+    volume: float = Field(..., ge=0.0, le=1.0)
 
 
 class PlaybackPlayRequest(BaseModel):
@@ -235,6 +245,7 @@ class PlaybackSettingsRequest(BaseModel):
     """调整播放循环、延迟补偿与录制参数请求体。"""
 
     av_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
+    volume: float | None = Field(default=None, ge=0.0, le=1.0)
     is_looping: bool | None = None
     loop_start: float | None = Field(default=None, ge=0.0)
     loop_end: float | None = Field(default=None, ge=0.0)
