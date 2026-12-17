@@ -1,5 +1,6 @@
 import type {
   AudioMode,
+  HealthStatus,
   JobProgress,
   ParameterBindingCheckItem,
   PerformanceScript,
@@ -38,6 +39,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   // System & Config
+  getHealth: () => requestJson<HealthStatus>('/api/health'),
   getConfig: () => requestJson<PublicConfig>('/api/config'),
   updateConfig: (payload: Record<string, unknown>) =>
     requestJson<PublicConfig>('/api/config', {

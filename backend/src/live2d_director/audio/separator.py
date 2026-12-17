@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -14,6 +12,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from live2d_director.audio.aligner import register_windows_cuda_dll_dirs
 from live2d_director.audio.loader import (
     ANALYSIS_SAMPLE_RATE,
     ASR_SAMPLE_RATE,
@@ -25,6 +24,8 @@ from live2d_director.audio.loader import (
 logger = logging.getLogger(__name__)
 
 SeparatorBackend = Literal["auto", "demucs", "audio_separator", "spectral_center"]
+
+_DEMUCS_MODEL_CACHE: dict[str, object] = {}
 
 
 @dataclass(slots=True)
@@ -81,6 +82,7 @@ def _has_module(name: str) -> bool:
 
 
 def _is_cuda_available() -> bool:
+    register_windows_cuda_dll_dirs()
     if not _has_module("torch"):
         return False
     try:
@@ -89,6 +91,43 @@ def _is_cuda_available() -> bool:
         return bool(torch.cuda.is_available())
     except Exception:
         return False
+
+
+def _write_wav_atomic(path: Path, data: np.ndarray, sample_rate: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.wav")
+    sf.write(str(tmp), np.clip(data, -1.0, 1.0).astype(np.float32), sample_rate, subtype="PCM_16")
+    tmp.replace(path)
+
+
+def _write_stems_soundfile(
+    vocals_mono: np.ndarray,
+    accomp_mono: np.ndarray,
+    sample_rate: int,
+    vocals_44k: Path,
+    vocals_16k: Path,
+    accomp_44k: Path,
+) -> None:
+    """Write standardized 44.1kHz mono vocals/accompaniment and 16kHz vocals via soundfile."""
+    if sample_rate != ANALYSIS_SAMPLE_RATE and vocals_mono.size > 0:
+        v_44 = signal.resample_poly(vocals_mono, ANALYSIS_SAMPLE_RATE, sample_rate).astype(
+            np.float32
+        )
+        a_44 = signal.resample_poly(accomp_mono, ANALYSIS_SAMPLE_RATE, sample_rate).astype(
+            np.float32
+        )
+    else:
+        v_44 = vocals_mono.astype(np.float32, copy=False)
+        a_44 = accomp_mono.astype(np.float32, copy=False)
+
+    if v_44.size > 0:
+        v_16 = signal.resample_poly(v_44, ASR_SAMPLE_RATE, ANALYSIS_SAMPLE_RATE).astype(np.float32)
+    else:
+        v_16 = np.zeros(0, dtype=np.float32)
+
+    _write_wav_atomic(vocals_44k, v_44, ANALYSIS_SAMPLE_RATE)
+    _write_wav_atomic(accomp_44k, a_44, ANALYSIS_SAMPLE_RATE)
+    _write_wav_atomic(vocals_16k, v_16, ASR_SAMPLE_RATE)
 
 
 def separate_spectral_center(
@@ -254,7 +293,9 @@ class VocalSeparator:
 
         if resolved_backend == "demucs":
             try:
-                self._run_demucs(loaded.wav_stereo_44k_path, sep_dir, vocals_44k, vocals_16k, accomp_44k)
+                self._run_demucs(
+                    loaded.wav_stereo_44k_path, sep_dir, vocals_44k, vocals_16k, accomp_44k
+                )
                 return SeparationResult(
                     vocals_44k_path=vocals_44k,
                     vocals_16k_path=vocals_16k,
@@ -358,52 +399,103 @@ class VocalSeparator:
         vocals_16k: Path,
         accomp_44k: Path,
     ) -> None:
-        device = "cuda" if _is_cuda_available() else "cpu"
-        raw_out = sep_dir / "demucs_raw"
-        raw_out.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            sys.executable,
-            "-m",
-            "demucs",
-            "--two-stems=vocals",
-            "-n",
-            self.demucs_model,
-            "-d",
-            device,
-            "-o",
-            str(raw_out),
-            str(stereo_wav),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"demucs exited with {proc.returncode}: {proc.stderr.strip()}")
+        """Run Demucs in-process via PyTorch CUDA with soundfile I/O.
 
-        stem_dir = raw_out / self.demucs_model / stereo_wav.stem
-        raw_vocals = stem_dir / "vocals.wav"
-        raw_no_vocals = stem_dir / "no_vocals.wav"
-        if not raw_vocals.is_file() or not raw_no_vocals.is_file():
-            raise RuntimeError(f"Expected Demucs stems missing in {stem_dir}")
+        Avoids `torchaudio.load`/`torchaudio.save` (torchcodec issues on torchaudio 2.x)
+        and Windows non-ASCII CLI path failures.
+        """
+        del sep_dir  # Stems are written directly to the final paths via soundfile
+        register_windows_cuda_dll_dirs()
 
-        run_ffmpeg_convert(
-            raw_vocals,
+        import torch  # type: ignore[import-not-found]
+        from demucs.apply import apply_model  # type: ignore[import-not-found]
+        from demucs.pretrained import get_model  # type: ignore[import-not-found]
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        model = _DEMUCS_MODEL_CACHE.get(self.demucs_model)
+        if model is None:
+            logger.info("Loading Demucs model '%s' on %s", self.demucs_model, device)
+            model = get_model(self.demucs_model)
+            model.eval()
+            _DEMUCS_MODEL_CACHE[self.demucs_model] = model
+
+        model_sr = int(getattr(model, "samplerate", ANALYSIS_SAMPLE_RATE))
+        model_channels = int(getattr(model, "audio_channels", 2))
+        model_sources = list(getattr(model, "sources", ["drums", "bass", "other", "vocals"]))
+        if "vocals" not in model_sources:
+            raise RuntimeError(f"Demucs model '{self.demucs_model}' has no 'vocals' stem: {model_sources}")
+        vocal_idx = model_sources.index("vocals")
+
+        # Read audio via soundfile (UTF-8 / Chinese Windows paths safe)
+        audio_np, src_sr = sf.read(str(stereo_wav), dtype="float32", always_2d=True)
+        if audio_np.shape[0] == 0:
+            empty = np.zeros(0, dtype=np.float32)
+            _write_stems_soundfile(empty, empty, ANALYSIS_SAMPLE_RATE, vocals_44k, vocals_16k, accomp_44k)
+            return
+
+        # Match model expected channel count (typically 2)
+        if audio_np.shape[1] == 1 and model_channels == 2:
+            audio_np = np.repeat(audio_np, 2, axis=1)
+        elif audio_np.shape[1] > model_channels:
+            audio_np = audio_np[:, :model_channels]
+
+        # Resample to model sample rate if needed
+        if int(src_sr) != model_sr:
+            channels = [
+                signal.resample_poly(audio_np[:, ch], model_sr, int(src_sr)).astype(np.float32)
+                for ch in range(audio_np.shape[1])
+            ]
+            audio_np = np.stack(channels, axis=1)
+
+        # Standard Demucs channel-first normalization
+        wav_tensor = torch.from_numpy(np.ascontiguousarray(audio_np.T)).float()
+        ref = wav_tensor.mean(0)
+        ref_mean = ref.mean()
+        ref_std = ref.std() + 1e-8
+        wav_norm = (wav_tensor - ref_mean) / ref_std
+
+        def _infer(target_device: str) -> object:
+            model.to(target_device)  # type: ignore[attr-defined]
+            with torch.inference_mode():
+                return apply_model(
+                    model,
+                    wav_norm.unsqueeze(0),
+                    device=target_device,
+                    shifts=1,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                )[0]
+
+        try:
+            sources = _infer(device)
+        except Exception as exc:
+            if device == "cuda":
+                logger.warning("Demucs CUDA inference failed (%s); retrying on CPU.", exc)
+                sources = _infer("cpu")
+            else:
+                raise
+
+        sources = sources * ref_std + ref_mean  # type: ignore[operator]
+        vocals_tensor = sources[vocal_idx]  # type: ignore[index]
+        accomp_tensors = [sources[i] for i in range(len(model_sources)) if i != vocal_idx]  # type: ignore[index]
+        accomp_tensor = (
+            torch.stack(accomp_tensors, dim=0).sum(dim=0)
+            if accomp_tensors
+            else torch.zeros_like(vocals_tensor)
+        )
+
+        vocals_mono = vocals_tensor.detach().cpu().mean(dim=0).numpy().astype(np.float32)
+        accomp_mono = accomp_tensor.detach().cpu().mean(dim=0).numpy().astype(np.float32)
+
+        _write_stems_soundfile(
+            vocals_mono,
+            accomp_mono,
+            model_sr,
             vocals_44k,
-            sample_rate=ANALYSIS_SAMPLE_RATE,
-            channels=1,
-            ffmpeg_bin=self.ffmpeg_bin,
-        )
-        run_ffmpeg_convert(
-            raw_vocals,
             vocals_16k,
-            sample_rate=ASR_SAMPLE_RATE,
-            channels=1,
-            ffmpeg_bin=self.ffmpeg_bin,
-        )
-        run_ffmpeg_convert(
-            raw_no_vocals,
             accomp_44k,
-            sample_rate=ANALYSIS_SAMPLE_RATE,
-            channels=1,
-            ffmpeg_bin=self.ffmpeg_bin,
         )
 
     def _run_audio_separator(
@@ -414,6 +506,7 @@ class VocalSeparator:
         vocals_16k: Path,
         accomp_44k: Path,
     ) -> None:
+        register_windows_cuda_dll_dirs()
         from audio_separator.separator import Separator  # type: ignore[import-not-found]
 
         raw_out = sep_dir / "audio_separator_raw"
@@ -468,14 +561,4 @@ class VocalSeparator:
     ) -> None:
         samples, sr = load_wav_stereo_or_mono(stereo_wav)
         vocals, accomp = separate_spectral_center(samples, sr)
-
-        sf.write(str(vocals_44k), vocals, sr, subtype="PCM_16")
-        sf.write(str(accomp_44k), accomp, sr, subtype="PCM_16")
-
-        # Resample vocals to 16kHz mono for ASR without needing an extra ffmpeg call if possible
-        if sr == ASR_SAMPLE_RATE:
-            vocals_16 = vocals
-        else:
-            vocals_16 = signal.resample_poly(vocals, ASR_SAMPLE_RATE, sr).astype(np.float32)
-            vocals_16 = np.clip(vocals_16, -1.0, 1.0)
-        sf.write(str(vocals_16k), vocals_16, ASR_SAMPLE_RATE, subtype="PCM_16")
+        _write_stems_soundfile(vocals, accomp, sr, vocals_44k, vocals_16k, accomp_44k)

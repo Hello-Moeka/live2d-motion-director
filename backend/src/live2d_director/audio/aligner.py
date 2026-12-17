@@ -5,7 +5,10 @@ from __future__ import annotations
 import difflib
 import importlib.util
 import logging
+import os
 import re
+import site
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -607,8 +610,105 @@ def _segment_intensity(
 
 
 # ---------------------------------------------------------------------------
-# 3. Faster-Whisper Lazy Adapter
+# 3. Windows CUDA DLL Registration & Faster-Whisper Lazy Adapter
 # ---------------------------------------------------------------------------
+
+_REGISTERED_DLL_HANDLES: list[object] = []
+_REGISTERED_DLL_DIRS: set[str] = set()
+
+
+def _discover_cuda_dll_dirs(extra_roots: list[Path] | None = None) -> list[Path]:
+    """Locate `nvidia/*/bin` and `torch/lib` directories in the active Python environment."""
+    roots: list[Path] = []
+    if extra_roots:
+        roots.extend(extra_roots)
+
+    try:
+        for sp in site.getsitepackages():
+            roots.append(Path(sp))
+    except Exception:
+        pass
+
+    user_site = getattr(site, "getusersitepackages", lambda: None)()
+    if user_site:
+        roots.append(Path(user_site))
+
+    prefix_site = Path(sys.prefix) / "Lib" / "site-packages"
+    roots.append(prefix_site)
+
+    for entry in sys.path:
+        if entry and "site-packages" in entry.lower():
+            roots.append(Path(entry))
+
+    seen_roots: set[str] = set()
+    dll_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    for root in roots:
+        try:
+            resolved_root = str(root.resolve()).lower()
+        except OSError:
+            continue
+        if resolved_root in seen_roots or not root.is_dir():
+            continue
+        seen_roots.add(resolved_root)
+
+        nvidia_dir = root / "nvidia"
+        if nvidia_dir.is_dir():
+            for pkg_dir in sorted(nvidia_dir.iterdir()):
+                bin_dir = pkg_dir / "bin"
+                if bin_dir.is_dir():
+                    key = str(bin_dir.resolve()).lower()
+                    if key not in seen_dirs:
+                        seen_dirs.add(key)
+                        dll_dirs.append(bin_dir.resolve())
+
+        torch_lib = root / "torch" / "lib"
+        if torch_lib.is_dir():
+            key = str(torch_lib.resolve()).lower()
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                dll_dirs.append(torch_lib.resolve())
+
+    return dll_dirs
+
+
+def register_windows_cuda_dll_dirs(extra_roots: list[Path] | None = None) -> list[Path]:
+    """Register Windows CUDA DLL directories (`nvidia/*/bin`, `torch/lib`) via add_dll_directory & PATH.
+
+    Safe and idempotent on all platforms; prevents missing `cublas64_12.dll` / `cudnn_ops64_9.dll`
+    errors when initializing `faster-whisper` (CTranslate2) or PyTorch CUDA on Windows.
+    """
+    candidates = _discover_cuda_dll_dirs(extra_roots=extra_roots)
+    newly_added: list[Path] = []
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+
+    current_path = os.environ.get("PATH", "")
+    path_entries = [p for p in current_path.split(os.pathsep) if p]
+    path_lower = {p.lower() for p in path_entries}
+    path_prefix: list[str] = []
+
+    for directory in candidates:
+        dir_str = str(directory)
+        key = dir_str.lower()
+        if key not in _REGISTERED_DLL_DIRS:
+            if add_dll_dir is not None:
+                try:
+                    handle = add_dll_dir(dir_str)
+                    _REGISTERED_DLL_HANDLES.append(handle)
+                except OSError as exc:
+                    logger.debug("os.add_dll_directory failed for %s: %s", dir_str, exc)
+            _REGISTERED_DLL_DIRS.add(key)
+            newly_added.append(directory)
+
+        if key not in path_lower:
+            path_prefix.append(dir_str)
+            path_lower.add(key)
+
+    if path_prefix:
+        os.environ["PATH"] = os.pathsep.join(path_prefix + path_entries)
+
+    return newly_added
 
 
 def _has_faster_whisper() -> bool:
@@ -616,6 +716,8 @@ def _has_faster_whisper() -> bool:
 
 
 def _select_whisper_device(requested_device: str, requested_compute: str) -> tuple[str, str]:
+    register_windows_cuda_dll_dirs()
+
     if requested_device != "auto":
         return requested_device, requested_compute
 
@@ -627,7 +729,7 @@ def _select_whisper_device(requested_device: str, requested_compute: str) -> tup
             cuda_ok = int(ctranslate2.get_cuda_device_count()) > 0
         except Exception:
             cuda_ok = False
-    elif importlib.util.find_spec("torch") is not None:
+    if not cuda_ok and importlib.util.find_spec("torch") is not None:
         try:
             import torch  # type: ignore[import-not-found]
 
@@ -638,6 +740,24 @@ def _select_whisper_device(requested_device: str, requested_compute: str) -> tup
     if cuda_ok:
         return "cuda", requested_compute or "float16"
     return "cpu", "int8"
+
+
+def _load_audio_for_whisper(audio_16k_path: str | Path) -> np.ndarray | str:
+    """Read 16kHz mono float32 waveform via soundfile to avoid Windows non-ASCII PyAV issues."""
+    path = Path(audio_16k_path)
+    try:
+        import soundfile as sf
+        from scipy import signal
+
+        data, sr = sf.read(str(path), dtype="float32", always_2d=False)
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = np.mean(arr, axis=1, dtype=np.float32)
+        if int(sr) != 16000 and arr.size > 0:
+            arr = signal.resample_poly(arr, 16000, int(sr)).astype(np.float32)
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    except Exception:
+        return str(path)
 
 
 class FasterWhisperASR:
@@ -655,6 +775,8 @@ class FasterWhisperASR:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
+        self.active_device: str | None = None
+        self.active_compute_type: str | None = None
         self._model: object | None = None
 
     def _get_model(self) -> object:
@@ -664,11 +786,33 @@ class FasterWhisperASR:
             raise RuntimeError(
                 "faster-whisper is not installed. Install optional extra 'ml' to enable CUDA ASR."
             )
+
+        register_windows_cuda_dll_dirs()
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
         dev, ctype = _select_whisper_device(self.device, self.compute_type)
-        logger.info("Loading faster-whisper model=%s device=%s compute_type=%s", self.model_size, dev, ctype)
-        self._model = WhisperModel(self.model_size, device=dev, compute_type=ctype)
+        logger.info(
+            "Loading faster-whisper model=%s device=%s compute_type=%s",
+            self.model_size,
+            dev,
+            ctype,
+        )
+        try:
+            self._model = WhisperModel(self.model_size, device=dev, compute_type=ctype)
+            self.active_device = dev
+            self.active_compute_type = ctype
+        except Exception as exc:
+            if dev == "cuda":
+                logger.warning(
+                    "faster-whisper CUDA (%s) initialization failed (%s); falling back to CPU int8.",
+                    ctype,
+                    exc,
+                )
+                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+                self.active_device = "cpu"
+                self.active_compute_type = "int8"
+            else:
+                raise
         return self._model
 
     def transcribe(
@@ -678,14 +822,38 @@ class FasterWhisperASR:
         language: str | None = None,
     ) -> list[ASRWord]:
         model = self._get_model()
-        segments, _info = model.transcribe(  # type: ignore[attr-defined]
-            str(audio_16k_path),
-            word_timestamps=True,
-            vad_filter=True,
-            language=language,
-        )
+        audio_input = _load_audio_for_whisper(audio_16k_path)
+        try:
+            segments, _info = model.transcribe(  # type: ignore[attr-defined]
+                audio_input,
+                word_timestamps=True,
+                vad_filter=True,
+                language=language,
+            )
+            segment_list = list(segments)
+        except Exception as exc:
+            if self.active_device == "cuda":
+                logger.warning(
+                    "faster-whisper CUDA inference failed (%s); retrying on CPU int8.",
+                    exc,
+                )
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+                self.active_device = "cpu"
+                self.active_compute_type = "int8"
+                segments, _info = self._model.transcribe(  # type: ignore[attr-defined]
+                    audio_input,
+                    word_timestamps=True,
+                    vad_filter=True,
+                    language=language,
+                )
+                segment_list = list(segments)
+            else:
+                raise
+
         words: list[ASRWord] = []
-        for seg in segments:
+        for seg in segment_list:
             seg_words = getattr(seg, "words", None) or []
             if seg_words:
                 for w in seg_words:
@@ -1107,11 +1275,16 @@ class ScriptAligner:
                     words = align_script_to_asr(tokens, asr_words, duration=duration)
                     method = f"{provider.name}-forced"
                 elif not tokens and asr_words:
-                    # User supplied no script; adopt ASR words directly
+                    # User supplied no script; adopt ASR words directly with natural spacing
                     expanded = _expand_asr_words_to_units(asr_words, duration)
                     offset = 0
                     rebuilt_parts: list[str] = []
+                    prev_is_latin = False
                     for u in expanded:
+                        cur_is_latin = bool(u.text) and u.text[0].isascii() and u.text[0].isalnum()
+                        if rebuilt_parts and (prev_is_latin or cur_is_latin):
+                            rebuilt_parts.append(" ")
+                            offset += 1
                         words.append(
                             AlignedWord(
                                 text=u.text,
@@ -1123,6 +1296,7 @@ class ScriptAligner:
                         )
                         rebuilt_parts.append(u.text)
                         offset += len(u.text)
+                        prev_is_latin = cur_is_latin
                     cleaned_script = "".join(rebuilt_parts)
                     method = provider.name
             except Exception as exc:

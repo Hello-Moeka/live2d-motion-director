@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import math
 import random
@@ -251,11 +252,12 @@ def _try_import_attr(module_path: str, attr_name: str) -> Any | None:
 class DirectorRuntime:
     """API 层全局运行时容器，统一管理存储、引擎调用、VTS 状态与同步播放。"""
 
-    def __init__(self, settings: AppSettings) -> None:
+    def __init__(self, settings: AppSettings, *, use_asr: bool = True) -> None:
         self.settings = settings.model_copy(deep=True)
         self.settings.ensure_directories()
         self.store = ProjectStore(self.settings)
         self.hub = EventHub()
+        self._use_asr = use_asr
 
         # 加载本地持久化配置覆盖
         self._apply_persisted_config()
@@ -283,6 +285,9 @@ class DirectorRuntime:
         self._jobs: dict[str, JobProgress] = {}
         self._project_latest_job: dict[str, str] = {}
         self._job_tasks: dict[str, asyncio.Task[Any]] = {}
+
+        # 硬件与可选 ML 能力探测缓存（避免高频轮询重复加载大库）
+        self._capabilities_cache: dict[str, bool] | None = None
 
         # 播放引擎状态
         self._playback = PlaybackStateResponse(
@@ -357,6 +362,42 @@ class DirectorRuntime:
             "sync_player": _try_import_attr("live2d_director.sync.player", "SyncPlaybackEngine") is not None,
         }
 
+    def detect_capabilities(self) -> dict[str, bool]:
+        """探测本机可选 ML/CUDA/音频播放扩展能力（带结果缓存，安全零异常）。"""
+        if self._capabilities_cache is not None:
+            return dict(self._capabilities_cache)
+
+        asr_available = importlib.util.find_spec("faster_whisper") is not None
+        demucs_available = importlib.util.find_spec("demucs") is not None
+        sounddevice_available = importlib.util.find_spec("sounddevice") is not None
+
+        cuda_available = False
+        if importlib.util.find_spec("torch") is not None:
+            try:
+                torch_mod = importlib.import_module("torch")
+                cuda_mod = getattr(torch_mod, "cuda", None)
+                if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)):
+                    cuda_available = bool(cuda_mod.is_available())
+            except Exception:
+                cuda_available = False
+
+        if not cuda_available and importlib.util.find_spec("ctranslate2") is not None:
+            try:
+                ct2_mod = importlib.import_module("ctranslate2")
+                get_cnt = getattr(ct2_mod, "get_cuda_device_count", None)
+                if callable(get_cnt):
+                    cuda_available = int(get_cnt()) > 0
+            except Exception:
+                cuda_available = False
+
+        self._capabilities_cache = {
+            "asr_available": asr_available,
+            "cuda_available": cuda_available,
+            "demucs_available": demucs_available,
+            "sounddevice_available": sounddevice_available,
+        }
+        return dict(self._capabilities_cache)
+
     def get_health(self) -> HealthResponse:
         return HealthResponse(
             status="ok",
@@ -365,6 +406,7 @@ class DirectorRuntime:
             vts_authenticated=self._vts_status.authenticated,
             driver_mode=self._vts_status.driver_mode,
             engines=self.detect_engines(),
+            capabilities=self.detect_capabilities(),
         )
 
     def get_public_config(self) -> PublicConfigResponse:
@@ -1119,12 +1161,21 @@ class DirectorRuntime:
             if self.store.load_script(project_id) is None:
                 await self.generate_script(project_id, mode="local")
 
+            has_manual_script = bool(script_text.strip())
+            word_count = len(analysis.words)
+            if word_count == 0:
+                done_msg = f"纯声学分析完成（时长 {analysis.duration:.2f}s，已启用纯声学口型与九轴驱动）"
+            elif has_manual_script:
+                done_msg = f"音频分析与台本对齐完成（时长 {analysis.duration:.2f}s，对齐 {word_count} 词）"
+            else:
+                done_msg = f"音频分析完成（时长 {analysis.duration:.2f}s，ASR 自动识别 {word_count} 词）"
+
             await self._update_job(
                 job_id,
                 stage="completed",
                 status=JobStatus.COMPLETED,
                 progress=1.0,
-                message=f"音频分析与台本对齐完成（时长 {analysis.duration:.2f}s，对齐 {len(analysis.words)} 词）",
+                message=done_msg,
             )
         except asyncio.CancelledError:
             await self._update_job(
@@ -1160,6 +1211,8 @@ class DirectorRuntime:
             init_kwargs["settings"] = self.settings
         elif "cache_dir" in sig.parameters:
             init_kwargs["cache_dir"] = self.settings.cache_dir
+        if "use_asr" in sig.parameters:
+            init_kwargs["use_asr"] = self._use_asr
         pipeline = pipeline_cls(**init_kwargs)
 
         analyze_fn = pipeline.analyze

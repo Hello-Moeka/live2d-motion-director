@@ -40,6 +40,34 @@ $env:LIVE2D_DIRECTOR_API_HOST = $BackendHost
 $env:LIVE2D_DIRECTOR_API_PORT = "$BackendPort"
 $env:VITE_BACKEND_URL = "http://${BackendHost}:${BackendPort}"
 
+function Register-CudaDllPaths {
+    $sitePackages = Join-Path $BackendDir ".venv\Lib\site-packages"
+    if (-not (Test-Path $sitePackages)) {
+        return
+    }
+    $extraDirs = @()
+    $nvidiaRoot = Join-Path $sitePackages "nvidia"
+    if (Test-Path $nvidiaRoot) {
+        $nvidiaBins = Get-ChildItem -Path $nvidiaRoot -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName "bin" } |
+            Where-Object { Test-Path $_ }
+        if ($nvidiaBins) {
+            $extraDirs += $nvidiaBins
+        }
+    }
+    $torchLib = Join-Path $sitePackages "torch\lib"
+    if (Test-Path $torchLib) {
+        $extraDirs += $torchLib
+    }
+    if ($extraDirs.Count -gt 0) {
+        $currentParts = ($env:PATH -split ";") | Where-Object { $_ }
+        $toPrepend = $extraDirs | Where-Object { $currentParts -notcontains $_ }
+        if ($toPrepend.Count -gt 0) {
+            $env:PATH = ($toPrepend -join ";") + ";" + $env:PATH
+        }
+    }
+}
+
 function Assert-BackendReady {
     if (-not (Test-Path $VenvPython)) {
         Write-Host "[Backend] 未检测到 backend\.venv，正在尝试执行 uv sync --python 3.11 --extra dev ..." -ForegroundColor Yellow
@@ -54,6 +82,7 @@ function Assert-BackendReady {
             Pop-Location
         }
     }
+    Register-CudaDllPaths
 }
 
 function Assert-FrontendReady {

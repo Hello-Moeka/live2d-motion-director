@@ -270,6 +270,23 @@ export interface ProjectState {
   active_job: JobProgress | null;
 }
 
+export interface SystemCapabilities {
+  asr_available: boolean;
+  cuda_available: boolean;
+  demucs_available: boolean;
+  sounddevice_available: boolean;
+}
+
+export interface HealthStatus {
+  status: string;
+  version: string;
+  vts_connected: boolean;
+  vts_authenticated: boolean;
+  driver_mode: VTSDriverMode;
+  engines: Record<string, boolean>;
+  capabilities: SystemCapabilities;
+}
+
 export interface PublicConfig {
   vts_ws_url: string;
   vts_default_mode: VTSDriverMode;

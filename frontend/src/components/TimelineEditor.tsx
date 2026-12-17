@@ -567,7 +567,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <Sparkles className="h-7 w-7" />
           </div>
           <h3 className="text-sm font-semibold text-slate-200">
-            上传音频并点击「分析音频与对齐台本」开启 6 轨仿生导演台
+            上传音频并点击「一键分析音频」开启 6 轨仿生导演台
           </h3>
           <p className="mt-1.5 max-w-md text-xs leading-relaxed text-studio-muted">
             分析完成后将自动生成高清晰音频波形、音乐节拍与段落色带、字词音素对齐、情绪区间、动作与视线意图、VTS

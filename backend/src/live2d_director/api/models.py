@@ -23,6 +23,7 @@ class HealthResponse(BaseModel):
     vts_authenticated: bool = False
     driver_mode: VTSDriverMode = VTSDriverMode.STANDARD
     engines: dict[str, bool] = Field(default_factory=dict)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
 
 
 class PublicConfigResponse(BaseModel):

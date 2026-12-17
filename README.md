@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>输入干声或混音音频 + 台本/歌词，经由声学音素对齐、本地/LLM 混合导演与 60fps 仿生动力学合成，实时驱动 VTube Studio 演绎自然逼真的唱歌与演说表演。</strong>
+  <strong>纯音频优先（Audio-First）——无需手写台本，上传干声或混音即可由本地 GPU 自动完成人声分离、ASR 听写与音素对齐，经本地/LLM 混合导演与 60fps 仿生动力学合成，实时驱动 VTube Studio 演绎自然逼真的唱歌与演说表演。</strong>
 </p>
 
 <p align="center">
@@ -43,11 +43,12 @@
 - **`<3Hz` 1/f 生理微震颤**：消除静止帧成为绝对笔直死线，同时严禁 `>4Hz` 高频抽搐。
 - **发声与口型临场微扰**：相同元音开口度随临场发声力度自然起伏。
 
-### 3. 干声与混音双兼容音频分析管线
-- 支持导入 `WAV / MP3 / FLAC / M4A` 音频，通过 FFmpeg 标准化为 `44.1kHz` 与 `16kHz` 并按 SHA256 缓存，同时生成 2000 桶 `WaveformPeaks` 供前端高帧率渲染。
-- 纯人声干声可一键直通零耗时；带伴奏混音支持延迟加载 CUDA 加速的 `demucs` / `audio-separator` 分离并缓存，未安装重型模型依赖时自动降级为 `spectral_center` 人声增强滤波。
-- 严格对齐 60fps 输出 10 通道 `AcousticFrames`（非对称 25ms/90ms RMS 包络、VAD、吸气换气检测、`librosa.yin` 周期性门控 F0、4.5–7.5Hz 颤音、共振峰元音特征）与唱歌模式 `BeatGrid` / `MusicSection`。
-- 优先使用 `faster-whisper` 强约束对齐用户台本/歌词，无模型权重或离线环境下自动无缝切换为 `EnergyFallbackAligner` 能量岛对齐，并映射为中英日跨语种 8 类音素（含双唇音前置闭口段）。
+### 3. 纯音频优先与干声/混音双兼容管线
+- **零台本开箱体验**：默认以「纯音频优先」运行，台本区可选折叠；留空台本时直接由本地 CUDA `faster-whisper`（`float16`）自动听写词/字级时间戳与文本，自动注入时间轴并供 LLM 导演理解语义；无模型权重或离线环境自动降级为 `EnergyFallbackAligner` 能量岛对齐与纯声学驱动。
+- **全格式解码与缓存**：支持导入 `WAV / MP3 / FLAC / M4A` 音频，通过 FFmpeg 标准化为 `44.1kHz` 与 `16kHz` 并按 SHA256 缓存，同时生成 2000 桶 `WaveformPeaks` 供前端高帧率渲染。
+- **进程内 CUDA 人声分离**：纯人声干声一键直通零耗时；带伴奏混音优先通过进程内 PyTorch CUDA `demucs` 分离（全链路走 `soundfile` 原子读写，彻底兼容 Windows 中文路径与现代 `torchaudio`），未安装重型模型依赖时自动降级为 `spectral_center` 人声增强滤波；`audio-separator` 独立提供于 `[ml-extra]` 扩展组。
+- **60fps 声学与音乐结构特征**：严格对齐 60fps 输出 10 通道 `AcousticFrames`（非对称 25ms/90ms RMS 包络、VAD、吸气换气检测、`librosa.yin` 周期性门控 F0、4.5–7.5Hz 颤音、共振峰元音特征）、唱歌模式 `BeatGrid` / `MusicSection` 以及中英日跨语种 8 类音素（含双唇音前置闭口段）。
+- **Windows CUDA DLL 自动注册**：`audio/aligner.py` 与 `start.ps1` 自动扫描并注册 `.venv` 内 `nvidia/*/bin`（cuBLAS / cuDNN / NVRTC）与 `torch/lib`，开箱免手动配置系统 CUDA `PATH`。
 
 ### 4. 本地 + LLM 混合导演编排
 - **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，离线即可生成完整 `PerformanceScript`。
@@ -74,7 +75,8 @@
 | 后端运行环境 | Python 3.11 (`uv`) · FastAPI · Uvicorn · Pydantic v2 | 异步 REST / WebSocket 接口、全局 Schema 校验与工程持久化 |
 | VTS 通讯层 | `websockets` (`asyncio`) · 单调时钟 (`perf_counter`) | VTS Public API v1.0 鉴权、能力探测、双模式映射、60fps 推流与本地 Mock VTS |
 | 音频与对齐层 | FFmpeg · `librosa` · `scipy` · `soundfile` · `pypinyin` | 标准化解码、60fps 声学/BPM 特征提取、能量岛回退对齐与中英日音素映射 |
-| 可选 ML / 音频输出 | `faster-whisper` · `demucs` · `audio-separator` (`[ml]`) · `sounddevice` (`[audio-playback]`) | 延迟导入；安装可选扩展组后启用高精度 ASR、CUDA 人声分离与本机声卡直出 |
+| 可选 ML 扩展 (`[ml]`) | `torch` / `torchaudio` (`pytorch-cu126` 索引) · `faster-whisper` · `demucs` · `nvidia-cublas-cu12` · `nvidia-cudnn-cu12` | 本地 GPU 加速零台本自动听写与进程内人声分离（额外 `audio-separator` 独立在 `[ml-extra]` 组） |
+| 可选声卡直出 (`[audio-playback]`) | `sounddevice` | 支持直接通过本机音频设备同步播放 WAV，未安装时自动切换浏览器时钟协同 |
 | 混合导演层 | `openai` Python SDK (`AsyncOpenAI`) + 本地规则引擎 | 支持任意 OpenAI 兼容端点，内置本地零外网基线与失败自动回退 |
 | 前端工作台 | React 18 · Vite 6 · TypeScript 5.7 · Tailwind CSS 3 | 6 轨可视化时间轴编辑器、风格/随机感调参面板、VTS 向导与实时 WebSocket 同步 |
 
@@ -94,15 +96,16 @@
 ### 1. 安装依赖
 
 ```powershell
-# 1) 安装后端 Python 3.11 核心与开发依赖
+# 1) 安装后端 Python 3.11 依赖
 cd backend
+# 基础模式（轻量，离线声学驱动 + 全部测试）
 uv sync --python 3.11 --extra dev
 
-# （可选）安装 CUDA 人声分离与 faster-whisper 扩展依赖
-# uv sync --python 3.11 --extra dev --extra ml
+# 推荐（NVIDIA CUDA GPU 完整版：自动通过 pyproject.toml 的 pytorch-cu126 索引安装 PyTorch CUDA + faster-whisper + demucs + sounddevice）
+uv sync --python 3.11 --extra dev --extra ml --extra audio-playback
 
-# （可选）安装本机声卡直接播放音频扩展依赖
-# uv sync --python 3.11 --extra dev --extra audio-playback
+# （可选）额外安装 audio-separator 扩展
+# uv sync --python 3.11 --extra dev --extra ml --extra ml-extra --extra audio-playback
 
 # 2) 安装前端依赖
 cd ..\frontend
@@ -111,7 +114,7 @@ npm install
 
 ### 2. 一键启动工作台（推荐）
 
-在仓库根目录直接运行 [`start.ps1`](start.ps1)，脚本会自动配置 `PYTHONUTF8=1` 与 `PYTHONPATH`（解决 Windows 中文路径下 Python 3.11 读取 `.pth` 的 GBK 解码问题），并同时启动 FastAPI 后端（`http://127.0.0.1:8000`）与 Vite 前端（`http://127.0.0.1:5173`）：
+在仓库根目录直接运行 [`start.ps1`](start.ps1)，脚本会自动配置 `PYTHONUTF8=1`、`PYTHONPATH`（规避 Windows 中文路径 `.pth` 编码问题）以及 `.venv` 内的 CUDA DLL 路径（`nvidia/*/bin` 与 `torch/lib`），并同时启动 FastAPI 后端（`http://127.0.0.1:8000`）与 Vite 前端（`http://127.0.0.1:5173`）：
 
 ```powershell
 # 同时启动前后端（按 Ctrl+C 统一优雅停止）
@@ -132,11 +135,11 @@ npm install
 > uv run uvicorn --app-dir src live2d_director.api.main:app --host 127.0.0.1 --port 8000
 > ```
 
-### 3. 五步完成首支表演录制
+### 3. 五步完成首支表演录制（纯音频优先）
 
-1. 浏览器访问 **`http://127.0.0.1:5173`**，点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
-2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」），粘贴台本或歌词并可按需插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等内联标签。
-3. 点击 **分析音频与对齐**，等待进度完成，再点击 **本地导演编排**（或在顶栏配置 OpenAI 兼容 API 后使用 **LLM 智能导演编排**）。
+1. 浏览器访问 **`http://127.0.0.1:5173`**，确认左栏本地加速徽标（`GPU ASR 就绪` / `Demucs 就绪`），点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
+2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」）；**无需手写台本**（可选展开折叠台本区补充精确歌词或插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等标签）。
+3. 点击 **一键分析音频**，本地 GPU 自动完成人声分离、60fps 声学/节拍提取与 ASR 自动听写对齐（可一键将识别文本导入台本区），随后点击 **本地导演编排** 或 **LLM 智能导演编排**。
 4. 在中央 6 轨时间轴上拖动游标实时预览模型姿态，微调情绪区间、动作/视线/表情事件，在右栏切换 4 套风格预设、调节 **真人随机感** 滑块或点击 **换一条演绎（随机种子）** 挑选最满意的 Take。
 5. 开启顶栏 **3 秒预备拍倒计时**，配合 OBS 按下录屏并启动同步播放；如需校准音画偏移，参考 [VTube Studio 双模式配置与 OBS 录制指南](docs/VTS_SETUP.md)。
 
@@ -173,7 +176,7 @@ npm install
 <details>
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
-- **系统与配置**：`GET /api/health`、`GET / PUT /api/config`、`GET /api/presets`
+- **系统与配置**：`GET /api/health`（返回 7 项 `engines` 接线状态与 `capabilities`: `asr_available` / `cuda_available` / `demucs_available` / `sounddevice_available`）、`GET / PUT /api/config`、`GET /api/presets`
 - **VTS 控制与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek}`、`PATCH /api/playback/settings`、`WS /ws/events`

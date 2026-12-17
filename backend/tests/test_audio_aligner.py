@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
+from live2d_director.audio import aligner as aligner_mod
 from live2d_director.audio.aligner import (
     ASRWord,
     EnergyFallbackAligner,
+    FasterWhisperASR,
     ScriptAligner,
     parse_inline_tags,
+    register_windows_cuda_dll_dirs,
     tokenize_script,
     word_to_phonemes,
     words_to_phoneme_segments,
@@ -236,3 +242,94 @@ def test_audio_pipeline_end_to_end_speech_and_singing(tmp_path: Path) -> None:
     assert len(singing_res.beat_grid.onset_strength) == singing_res.acoustic.num_frames
     assert len(singing_res.sections) >= 1
     assert singing_res.alignment_method == "energy-fallback"
+
+
+def test_zero_script_asr_builds_cleaned_script_and_phonemes(tmp_path: Path) -> None:
+    dummy_16k = tmp_path / "中文路径_16k.wav"
+    sf.write(str(dummy_16k), np.zeros(16000, dtype=np.float32), 16000)
+
+    mock_asr = _MockASRProvider(
+        words=[
+            ASRWord(text="你好", start=0.10, end=0.45, confidence=0.95),
+            ASRWord(text="baby", start=0.50, end=0.80, confidence=0.92),
+            ASRWord(text="pop", start=0.82, end=0.98, confidence=0.90),
+        ]
+    )
+    aligner = ScriptAligner(asr_provider=mock_asr, use_asr=True)
+    out = aligner.align(audio_16k_path=dummy_16k, script_text="", duration=1.0)
+
+    assert out.alignment_method == "mock-whisper"
+    assert out.cleaned_script == "你好 baby pop"
+    assert [w.text for w in out.words] == ["你", "好", "baby", "pop"]
+    assert any(p.phoneme == PhonemeType.BILABIAL for p in out.phonemes)
+
+
+def test_register_windows_cuda_dll_dirs_discovers_nvidia_and_torch_lib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cublas_bin = tmp_path / "nvidia" / "cublas" / "bin"
+    cudnn_bin = tmp_path / "nvidia" / "cudnn" / "bin"
+    torch_lib = tmp_path / "torch" / "lib"
+    cublas_bin.mkdir(parents=True)
+    cudnn_bin.mkdir(parents=True)
+    torch_lib.mkdir(parents=True)
+
+    monkeypatch.setattr(aligner_mod, "_REGISTERED_DLL_DIRS", set())
+    monkeypatch.setenv("PATH", "")
+
+    added = register_windows_cuda_dll_dirs(extra_roots=[tmp_path])
+    added_resolved = {p.resolve() for p in added}
+    assert cublas_bin.resolve() in added_resolved
+    assert cudnn_bin.resolve() in added_resolved
+    assert torch_lib.resolve() in added_resolved
+
+    # Second invocation is idempotent
+    assert register_windows_cuda_dll_dirs(extra_roots=[tmp_path]) == []
+
+
+def test_faster_whisper_cuda_failure_falls_back_to_cpu_int8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeWord:
+        def __init__(self, word: str, start: float, end: float, probability: float) -> None:
+            self.word = word
+            self.start = start
+            self.end = end
+            self.probability = probability
+
+    class _FakeSeg:
+        def __init__(self) -> None:
+            self.words = [_FakeWord("妈", 0.1, 0.4, 0.95)]
+            self.text = "妈"
+            self.start = 0.1
+            self.end = 0.4
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, device: str, compute_type: str) -> None:
+            calls.append((model_size, device, compute_type))
+            if device == "cuda":
+                raise RuntimeError("Simulated CUDA float16 init failure")
+
+        def transcribe(self, audio: object, **_kwargs: object) -> tuple[list[_FakeSeg], object]:
+            assert isinstance(audio, np.ndarray)
+            return [_FakeSeg()], object()
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(aligner_mod, "_has_faster_whisper", lambda: True)
+    monkeypatch.setattr(aligner_mod, "_select_whisper_device", lambda _d, _c: ("cuda", "float16"))
+
+    wav_16k = tmp_path / "中文测试_16k.wav"
+    sf.write(str(wav_16k), np.zeros(8000, dtype=np.float32), 16000)
+
+    asr = FasterWhisperASR(model_size="tiny", device="auto", compute_type="float16")
+    words = asr.transcribe(wav_16k)
+
+    assert calls == [("tiny", "cuda", "float16"), ("tiny", "cpu", "int8")]
+    assert asr.active_device == "cpu"
+    assert asr.active_compute_type == "int8"
+    assert len(words) == 1 and words[0].text == "妈"
+

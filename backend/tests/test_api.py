@@ -13,6 +13,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from live2d_director.api.app import create_app
+from live2d_director.api.runtime import DirectorRuntime
 from live2d_director.config import AppSettings
 from live2d_director.schemas import (
     EmotionLabel,
@@ -39,7 +40,9 @@ def _make_test_app(tmp_path: Path):
         vts_token_path=tmp_path / "data" / "vts_token.json",
     )
     settings.ensure_directories()
-    return create_app(settings=settings)
+    # 单元测试禁用大模型下载，保持纯离线秒级稳定回归（生产默认 use_asr=True）
+    runtime = DirectorRuntime(settings=settings, use_asr=False)
+    return create_app(settings=settings, runtime=runtime)
 
 
 def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
@@ -50,6 +53,10 @@ def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
         health = resp.json()
         assert health["status"] == "ok"
         assert "engines" in health
+        assert "capabilities" in health
+        for cap_key in ("asr_available", "cuda_available", "demucs_available", "sounddevice_available"):
+            assert cap_key in health["capabilities"]
+            assert isinstance(health["capabilities"][cap_key], bool)
 
         presets_resp = client.get("/api/presets")
         assert presets_resp.status_code == 200
@@ -234,6 +241,7 @@ def test_async_analyze_direct_script_edit_recompute_and_curves(tmp_path: Path) -
 
         assert final_job is not None
         assert final_job["status"] == "completed", f"分析失败: {final_job}"
+        assert "音频分析与台本对齐完成" in final_job["message"]
 
         # 检查工程状态已自动带有 analysis、script 与 motion_summary
         state = client.get(f"/api/projects/{pid}").json()
@@ -394,3 +402,37 @@ async def test_vts_test_pulse_disconnected_graceful(tmp_path: Path) -> None:
     assert res.sent_to_vts is False
     assert res.frames_sent >= 12
     await asyncio.sleep(0)
+
+
+def test_audio_first_zero_script_analyze_message(tmp_path: Path) -> None:
+    """验证无手写台本（纯音频优先）分析完成后的精准中文提示文案。"""
+    app = _make_test_app(tmp_path)
+    wav_bytes = _make_wav_bytes(1.0)
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/projects",
+            json={"name": "纯音频直驱测试", "mode": "speech", "script_text": ""},
+        ).json()["project_id"]
+        assert client.post(
+            f"/api/projects/{pid}/audio",
+            files={"file": ("pure.wav", wav_bytes, "audio/wav")},
+        ).status_code == 200
+
+        job_id = client.post(
+            f"/api/projects/{pid}/analyze",
+            json={"mode": "speech", "separate_vocals": False, "script_text": ""},
+        ).json()["job_id"]
+
+        final_job = None
+        for _ in range(120):
+            polled = client.get(f"/api/projects/{pid}/jobs/{job_id}").json()
+            if polled["status"] in ("completed", "failed"):
+                final_job = polled
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["status"] == "completed", f"纯音频分析失败: {final_job}"
+        msg = final_job["message"]
+        assert ("纯声学分析完成" in msg) or ("ASR 自动识别" in msg)

@@ -20,6 +20,7 @@ import type {
   SelectedTimelineItem,
   StyleControls,
   StylePresetInfo,
+  SystemCapabilities,
   VTSConnectionStatus,
   VTSDriverMode,
   VTSModelCapabilities,
@@ -65,6 +66,7 @@ export const App: React.FC = () => {
   const [separateVocals, setSeparateVocals] = useState(false);
 
   const [config, setConfig] = useState<PublicConfig | null>(null);
+  const [systemCapabilities, setSystemCapabilities] = useState<SystemCapabilities | null>(null);
   const [presets, setPresets] = useState<StylePresetInfo[]>([]);
   const [vtsStatus, setVtsStatus] = useState<VTSConnectionStatus>(DEFAULT_VTS_STATUS);
   const [vtsCapabilities, setVtsCapabilities] = useState<VTSModelCapabilities | null>(null);
@@ -142,7 +144,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     void (async () => {
       try {
-        const [cfg, presetList, vtsSt, caps, checkList, pb, projList] = await Promise.all([
+        const [health, cfg, presetList, vtsSt, caps, checkList, pb, projList] = await Promise.all([
+          api.getHealth(),
           api.getConfig(),
           api.getPresets(),
           api.getVtsStatus(),
@@ -151,6 +154,7 @@ export const App: React.FC = () => {
           api.getPlaybackStatus(),
           api.listProjects(),
         ]);
+        setSystemCapabilities(health.capabilities);
         setConfig(cfg);
         setPresets(presetList);
         setVtsStatus(vtsSt);
@@ -581,6 +585,13 @@ export const App: React.FC = () => {
           project={project}
           scriptText={scriptText}
           onChangeScriptText={setScriptText}
+          onImportRecognizedScript={(recognized) => {
+            setScriptText(recognized);
+            if (activeProjectId) {
+              void api.updateProject(activeProjectId, { script_text: recognized });
+            }
+            showToast('已将本地 ASR 识别文本导入台本编辑区，可随时插入表情标签', 'ok');
+          }}
           mode={mode}
           onChangeMode={(m) => {
             setMode(m);
@@ -602,6 +613,7 @@ export const App: React.FC = () => {
           onDirect={handleDirect}
           directing={directing}
           llmReady={Boolean(config?.llm_enabled && config?.llm_api_key_configured)}
+          systemCapabilities={systemCapabilities}
         />
 
         <TimelineEditor

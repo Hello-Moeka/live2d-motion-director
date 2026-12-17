@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,7 @@ import pytest
 import soundfile as sf
 
 from live2d_director.audio import loader as loader_mod
+from live2d_director.audio import separator as separator_mod
 from live2d_director.audio.loader import (
     ANALYSIS_SAMPLE_RATE,
     ASR_SAMPLE_RATE,
@@ -201,3 +204,115 @@ def test_spectral_center_handles_mono_gracefully() -> None:
     assert len(vocals) == len(mono)
     assert len(accomp) == len(mono)
     assert float(np.sqrt(np.mean(vocals**2))) > float(np.sqrt(np.mean(accomp**2)))
+
+
+def test_vocal_separator_demucs_inprocess_soundfile_chinese_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chinese_dir = tmp_path / "中文测试路径"
+    chinese_dir.mkdir(parents=True)
+    src = _write_sine_wav(chinese_dir / "合唱样本.wav", duration=0.5, sr=44100, stereo=True)
+
+    loader = AudioLoader(cache_root=chinese_dir / "缓存目录")
+    loaded = loader.load(src)
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = np.asarray(arr, dtype=np.float32)
+
+        def float(self) -> _FakeTensor:
+            return self
+
+        def mean(self, dim: int | None = None) -> _FakeTensor | float:
+            if dim is None:
+                return float(np.mean(self.arr))
+            return _FakeTensor(np.mean(self.arr, axis=dim))
+
+        def std(self) -> float:
+            return float(np.std(self.arr))
+
+        def unsqueeze(self, dim: int) -> _FakeTensor:
+            return _FakeTensor(np.expand_dims(self.arr, axis=dim))
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+        def __sub__(self, other: float) -> _FakeTensor:
+            return _FakeTensor(self.arr - other)
+
+        def __truediv__(self, other: float) -> _FakeTensor:
+            return _FakeTensor(self.arr / other)
+
+        def __mul__(self, other: float) -> _FakeTensor:
+            return _FakeTensor(self.arr * other)
+
+        def __add__(self, other: float) -> _FakeTensor:
+            return _FakeTensor(self.arr + other)
+
+        def __getitem__(self, idx: int) -> _FakeTensor:
+            return _FakeTensor(self.arr[idx])
+
+        def sum(self, dim: int = 0) -> _FakeTensor:
+            return _FakeTensor(np.sum(self.arr, axis=dim))
+
+    class _FakeModel:
+        samplerate = 44100
+        audio_channels = 2
+        sources = ["drums", "bass", "other", "vocals"]
+
+        def eval(self) -> None:
+            pass
+
+        def to(self, _device: str) -> _FakeModel:
+            return self
+
+    class _NoOpCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)  # type: ignore[attr-defined]
+    fake_torch.inference_mode = lambda: _NoOpCtx()  # type: ignore[attr-defined]
+    fake_torch.stack = lambda items, dim=0: _FakeTensor(np.stack([i.arr for i in items], axis=dim))  # type: ignore[attr-defined]
+    fake_torch.zeros_like = lambda t: _FakeTensor(np.zeros_like(t.arr))  # type: ignore[attr-defined]
+
+    fake_demucs = types.ModuleType("demucs")
+    fake_pretrained = types.ModuleType("demucs.pretrained")
+    fake_pretrained.get_model = lambda _name: _FakeModel()  # type: ignore[attr-defined]
+    fake_apply = types.ModuleType("demucs.apply")
+
+    def _fake_apply_model(_model: object, wav_batch: _FakeTensor, **_kwargs: object) -> _FakeTensor:
+        # wav_batch shape: (1, C, T) -> return (1, 4, C, T)
+        base = wav_batch.arr[0]
+        stems = np.stack([base * 0.1, base * 0.1, base * 0.2, base * 0.6], axis=0)
+        return _FakeTensor(stems[None, ...])
+
+    fake_apply.apply_model = _fake_apply_model  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
+    monkeypatch.setitem(sys.modules, "demucs.pretrained", fake_pretrained)
+    monkeypatch.setitem(sys.modules, "demucs.apply", fake_apply)
+    monkeypatch.setattr(separator_mod, "_DEMUCS_MODEL_CACHE", {})
+    monkeypatch.setattr(separator_mod, "_has_module", lambda name: name == "demucs")
+
+    sep = VocalSeparator(preferred_backend="demucs")
+    res = sep.separate(loaded, separate_vocals=True)
+
+    assert res.backend == "demucs"
+    assert res.separated is True
+    assert res.vocals_44k_path.is_file()
+    assert res.vocals_16k_path.is_file()
+    assert res.accompaniment_44k_path is not None and res.accompaniment_44k_path.is_file()
+    assert sf.info(str(res.vocals_16k_path)).samplerate == ASR_SAMPLE_RATE
+
