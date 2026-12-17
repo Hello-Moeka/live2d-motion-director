@@ -39,5 +39,5 @@
     - 全局 `Space` 播放/暂停、顶栏实时音量滑块/一键静音、整体配置包一键导出/导入（脱敏无明文密钥）。
     - 右侧双 Tab：8 套内置预设 + 跨项目自定义全局预设 CRUD；「模型适配 / 视觉中心」2D XY 十字准星、16 项参数 Min/Max 实时边界预览（含左右眼同帧联动）与换装保护锁面板。
     - 新建工程自动分配专属随机种子（`default_seed`）。
-  - 交付 Windows 一键启动脚本 `start.ps1`（UTF-8 中文路径适配 + CUDA DLL `PATH` 自动注册 + 完整进程树清理）、`docs/VTS_SETUP.md`、`assets/architecture.svg`、`.env.example` 与根目录 `README.md`。
+  - 交付 Windows 一键启动脚本 `start.ps1`（UTF-8 中文路径适配 + CUDA DLL `PATH` 自动注册 + 完整进程树清理）、`docs/VTS_SETUP.md`、`assets/architecture.svg`、`.env.example`、`LICENSE`（GNU AGPL-3.0）与根目录 `README.md`。
   - 自动化验证：后端 170 项 pytest 单元测试全通过、`ruff check` 0 错误、前端 `tsc --noEmit` 与 `vite build` 0 错误、`svg-lint` 0 错误 0 警告。

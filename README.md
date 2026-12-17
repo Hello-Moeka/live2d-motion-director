@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="MIT License" src="https://shieldcn.dev/badge/License-MIT-green.svg?variant=secondary" /></a>
+  <a href="LICENSE"><img alt="GNU AGPL-3.0 License" src="https://shieldcn.dev/badge/License-AGPL--3.0-blue.svg?variant=secondary" /></a>
   <img alt="Python 3.11" src="https://shieldcn.dev/badge/Python-3.11-blue.svg?variant=branded&logo=python" />
   <img alt="VTube Studio Public API v1.0" src="https://shieldcn.dev/badge/VTube%20Studio-API%20v1.0-purple.svg?variant=secondary" />
   <img alt="60fps Motion Engine" src="https://shieldcn.dev/badge/Motion-60fps%20Bionic-cyan.svg?variant=secondary" />
@@ -203,7 +203,7 @@ npm install
 
 ```text
 live2d-motion-director/
-├── LICENSE                             # MIT 开源许可证
+├── LICENSE                             # GNU AGPL-3.0 开源许可证
 ├── CHANGELOG.md                        # 版本变更日志
 ├── .env.example                        # 环境变量配置模板（含安全占位）
 ├── start.ps1                           # Windows PowerShell 5.1 一键启动脚本
@@ -264,4 +264,6 @@ npm run build
 
 ## License
 
-本项目采用 [MIT License](LICENSE) 开源许可 — Copyright (c) 2026 [Hello-Moeka](https://github.com/Hello-Moeka/live2d-motion-director)。
+本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 开源许可 — Copyright (c) 2026 [Hello-Moeka](https://github.com/Hello-Moeka/live2d-motion-director)。
+
+若你修改本项目并用于公开分发或网络服务部署，请遵循 GNU AGPL-3.0 协议条款公开对应修改源码。
