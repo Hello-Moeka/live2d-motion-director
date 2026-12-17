@@ -13,7 +13,7 @@ progress:
 
 ## Project Reference
 
-See: [.planning/PROJECT.md](file:///e:/OpenCode/Live2D仿真驱动/.planning/PROJECT.md) (updated 2026-12-17)
+See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-17)
 
 **Core value:** 彻底消除“人机感”——让没有真人摄像头或面捕设备的 Live2D 模型展现出具备生理惯性、呼吸微动、情绪张力、精准音素口型、非对称眨眼与自然眼神交流的仿生级表演。
 **Current focus:** v1.0 全栈交付验收完成（Phase 1–5 全部完成）

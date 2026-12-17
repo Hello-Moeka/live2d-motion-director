@@ -1,0 +1,43 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录版本变更。
+
+## [1.0.0] - 2026-12-17
+
+### Added
+
+- **Phase 1 — 项目底座与 VTube Studio 双模式通讯 (`schemas/`, `vts/`)**
+  - 建立 Python 3.11 (`uv`) + FastAPI + Pydantic v2 全局数据契约（`vts`、`audio`、`script`、`motion`、`project`）。
+  - 实现 `VTSClient` 异步 WebSocket 客户端：自动鉴权握手、Token 原子持久化、指数退避重连及当前模型参数/表情/热键动态能力探测。
+  - 实现 `DualModeParameterMapper` 双模式参数映射：开箱即用「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」，内置 `EyeOpen` 生理上限映射防瞪眼。
+  - 实现 60fps 单调时钟推流器 `VTSParameterStreamer`（0.15s 保活心跳防 VTS 1 秒失控超时、0.45s cubic ease-out 平滑归位）与本地异步 `MockVTSServer`。
+  - 支持按 `model_id` 持久化 `ModelCalibration`（`data/vts_calibration.json`）实时热更新参数 `Min/Max` 覆写、视觉中心 XY 偏移与头部联动微偏。
+
+- **Phase 2 — 纯音频优先与 CUDA 音频/音素分析管线 (`audio/`)**
+  - 实现 FFmpeg 多格式音频标准化（44.1kHz / 16kHz）与 SHA256 缓存、2000 桶多分辨率波形峰值提取。
+  - 支持纯人声干声零耗时直通与进程内 PyTorch CUDA `demucs` 人声分离（全链路 `soundfile` 原子读写，兼容 Windows 中文路径，缺重型依赖自动降级 `spectral_center` 滤波）。
+  - 实现 60fps 10 通道 `AcousticFrames`（非对称 25ms/90ms 包络、VAD、换气吸气检测、`librosa.yin` 基频音高与 4.5–7.5Hz 颤音、共振峰元音特征）及唱歌模式 BPM / 强拍 / 音乐段落划分。
+  - 集成 CUDA `faster-whisper` 自动听写与强约束对齐（零台本开箱自动听写 + `EnergyFallbackAligner` 离线回退），支持中英日跨语种 8 类音素映射与双唇音前置闭口约束，并自动注册 Windows CUDA DLL 搜索路径。
+
+- **Phase 3 — 去人机感仿生动力学与真人随机性引擎 (`motion/`)**
+  - 实现音素 + 共振峰双通道融合口型与 `BILABIAL` 强闭口门控，同步输出标准口型与 7 路 VBridger 精细口型。
+  - 实现临界步长子步迭代二阶弹簧阻尼九轴运动链、80–130ms 头身相位滞后与跨轴反向平衡、非等周期呼吸振荡器与多倍频 Perlin 漂移。
+  - 实现强镜头聚焦眼动、三段式停顿同步眨眼（余弦闭合 `62–76ms` + 谷底完全闭合停顿 `26–42ms` + 柔和弹开 `130–165ms`，双目异步 `0–4ms`）、VOR 前庭眼动反射与眼睑-视线垂直联动（全预设睁眼硬顶 `≤0.90`）。
+  - 落地 6 项真人面捕随机性与不确定性机理（OU 基准慢漂移、马尔可夫非机械方向转移与反应抖动、泊松偶发微动作、动态左右非对称、`<3Hz` 1/f 生理微震颤、发声临场微扰），由 `randomness` 调制且同 `seed` 100% 可复现。
+  - 实现唱歌模式乐句级 5 模态从容动作语汇状态机（8–16 拍 / `≥3.8s` 窗口、`0.95Hz` 丝滑过渡），内置 8 套风格预设（含首位实机精调推荐版 `user_tuned_singing`、6 唱歌 + 2 演说）。
+
+- **Phase 4 — 本地 + LLM 混合导演编排与换装保护 (`director/`)**
+  - 实现零外网纯本地基线 `LocalDirector`（解析中英文内联标签、4.2s 动作冷却与 3.5s 情绪合并、85%–92% 镜头聚焦原则、受控随机多 Take）。
+  - 实现 OpenAI 兼容异步导演 `LLMDirector`：优先 `stream=True` 流式保活防长音频/中转站超时（默认 `120s`，上限 `600s`）、参数不兼容自动降级重试、紧凑输出预算、高优先级工程附加导演提示词（`director_instruction`）、一键连通性测速（`test_connection`）及异常优雅回退本地基线。
+  - 实现换装 / 配饰 / 常驻表情保护锁（`is_likely_outfit_or_accessory` 自动识别 + 用户手动锁定 `protected_expressions` / `protected_hotkeys`），防止导演误触衣服与配饰。
+
+- **Phase 5 — 本地 Web 后期工作台、音画同步录制与工程文档 (`sync/`, `api/`, `frontend/`, `docs/`)**
+  - 实现单调时钟高精度同步播放引擎 `SyncPlaybackEngine`（支持 `sounddevice` 直出与浏览器时钟协同、正负毫秒级 `av_offset_ms` 校准、3 秒预备拍倒计时、起止平滑姿态、实时音量调节与防 VTS 651 报错容错）。
+  - 实现 FastAPI REST + WebSocket 服务与 React 18 + Vite 6 + TypeScript + Tailwind CSS 暗色后期工作台：
+    - 纯音频优先左栏（默认折叠可选台本、本地加速徽标、LLM 附加导演提示词与人设芯片）。
+    - 6 轨 Canvas/SVG 时间轴（顶部标尺栏光标锚点滚轮缩放、`Shift + 滚轮` 平移、情绪/动作/表情轨自动多泳道防重叠排版、Scrubbing 实时预览）。
+    - 全局 `Space` 播放/暂停、顶栏实时音量滑块/一键静音、整体配置包一键导出/导入（脱敏无明文密钥）。
+    - 右侧双 Tab：8 套内置预设 + 跨项目自定义全局预设 CRUD；「模型适配 / 视觉中心」2D XY 十字准星、16 项参数 Min/Max 实时边界预览（含左右眼同帧联动）与换装保护锁面板。
+    - 新建工程自动分配专属随机种子（`default_seed`）。
+  - 交付 Windows 一键启动脚本 `start.ps1`（UTF-8 中文路径适配 + CUDA DLL `PATH` 自动注册 + 完整进程树清理）、`docs/VTS_SETUP.md`、`assets/architecture.svg`、`.env.example` 与根目录 `README.md`。
+  - 自动化验证：后端 170 项 pytest 单元测试全通过、`ruff check` 0 错误、前端 `tsc --noEmit` 与 `vite build` 0 错误、`svg-lint` 0 错误 0 警告。

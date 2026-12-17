@@ -12,15 +12,17 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#系统架构">系统架构</a> ·
-  <a href="docs/VTS_SETUP.md">VTS 双模式与 OBS 录制指南</a> ·
+  <a href="docs/VTS_SETUP.md">VTS 双模式与录制指南</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
   <a href="#配置与接口说明">配置与接口</a> ·
   <a href="#开发与测试">开发与测试</a>
 </p>
 
 <p align="center">
+  <a href="LICENSE"><img alt="MIT License" src="https://shieldcn.dev/badge/License-MIT-green.svg?variant=secondary" /></a>
   <img alt="Python 3.11" src="https://shieldcn.dev/badge/Python-3.11-blue.svg?variant=branded&logo=python" />
   <img alt="VTube Studio Public API v1.0" src="https://shieldcn.dev/badge/VTube%20Studio-API%20v1.0-purple.svg?variant=secondary" />
-  <img alt="60fps Motion Engine" src="https://shieldcn.dev/badge/Motion-60fps%20Bionic-green.svg?variant=secondary" />
+  <img alt="60fps Motion Engine" src="https://shieldcn.dev/badge/Motion-60fps%20Bionic-cyan.svg?variant=secondary" />
   <img alt="Dual Mode 9-Axis and VBridger" src="https://shieldcn.dev/badge/Driver-Standard%20%2B%209--Axis%20%2F%20VBridger-orange.svg?variant=secondary" />
 </p>
 
@@ -95,9 +97,16 @@
 - **VTube Studio**：开启 Public API（默认 `ws://127.0.0.1:8001`，详见 [VTS 配置指南](docs/VTS_SETUP.md)）
 - **可选 GPU**：配备 NVIDIA CUDA 显卡时可安装 `[ml]` 扩展组加速人声分离与语音对齐
 
-### 1. 安装依赖
+### 1. 克隆仓库与安装依赖
 
 ```powershell
+# 克隆仓库
+git clone https://github.com/Hello-Moeka/live2d-motion-director.git
+cd live2d-motion-director
+
+# （可选）按需复制环境变量模板
+# Copy-Item .env.example .env
+
 # 1) 安装后端 Python 3.11 依赖
 cd backend
 # 基础模式（轻量，离线声学驱动 + 全部测试）
@@ -149,6 +158,8 @@ npm install
 
 ## 配置与接口说明
 
+完整环境变量模板见 [`.env.example`](.env.example)（复制为 `.env` 按需调整，`.env` 已被 `.gitignore` 忽略）。
+
 <details>
 <summary><strong>展开查看全部环境变量（前缀 <code>LIVE2D_DIRECTOR_</code>，支持 <code>.env</code> 文件）</strong></summary>
 
@@ -191,12 +202,15 @@ npm install
 ## 项目目录结构
 
 ```text
-Live2D仿真驱动/
+live2d-motion-director/
+├── LICENSE                             # MIT 开源许可证
+├── CHANGELOG.md                        # 版本变更日志
+├── .env.example                        # 环境变量配置模板（含安全占位）
 ├── start.ps1                           # Windows PowerShell 5.1 一键启动脚本
 ├── assets/
 │   └── architecture.svg                # 系统架构与仿生驱动流水线矢量图
 ├── docs/
-│   └── VTS_SETUP.md                    # VTube Studio 双模式配置与 OBS 同步录制指南
+│   └── VTS_SETUP.md                    # VTube Studio 双模式配置、模型校准与 OBS 录制指南
 ├── data/                               # 本地运行时持久化目录（已被 .gitignore 忽略）
 │   ├── runtime_config.json             # 本机配置（VTS URL、LLM 设置等）
 │   ├── vts_token.json                  # VTS 插件鉴权 Token
@@ -232,10 +246,10 @@ Live2D仿真驱动/
 所有后端自动化测试均内置合成音频与本地异步 `MockVTSServer`，**无需启动实体 VTube Studio 或联网下载模型**即可运行：
 
 ```powershell
-# 后端单元测试与静态代码检查
+# 后端单元测试与静态代码检查（当前套件共 170 项测试）
 cd backend
-uv run pytest -v
-uv run ruff check src tests
+uv run --no-sync pytest -v
+uv run --no-sync ruff check src tests
 
 # 前端 TypeScript 类型检查与生产构建
 cd ..\frontend
@@ -244,4 +258,10 @@ npm run build
 ```
 
 > [!TIP]
-> 详细规划与开发历程记录于 `.planning/` 目录（`PROJECT.md`、`REQUIREMENTS.md`、`ROADMAP.md`、`research/ARCHITECTURE.md`）。
+> 详细规划与演进记录见 [CHANGELOG.md](CHANGELOG.md) 与 `.planning/` 目录（`PROJECT.md`、`REQUIREMENTS.md`、`ROADMAP.md`、`research/ARCHITECTURE.md`）。
+
+---
+
+## License
+
+本项目采用 [MIT License](LICENSE) 开源许可 — Copyright (c) 2026 [Hello-Moeka](https://github.com/Hello-Moeka/live2d-motion-director)。
