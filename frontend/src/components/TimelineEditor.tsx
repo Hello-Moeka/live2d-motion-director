@@ -81,6 +81,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     CURVE_CHANNEL_META.filter((c) => c.defaultEnabled).map((c) => c.key),
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rulerRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const curvesCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<DragOperation | null>(null);
@@ -93,11 +94,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const duration = Math.max(analysis?.duration ?? script?.duration ?? 0, 1);
   const timelineWidth = Math.max(820, Math.ceil(duration * pxPerSec) + 48);
 
-  // 非被动滚轮监听：悬停滚轮以光标时间为锚点平滑缩放，Shift + 滚轮横向平移
+  // 非被动滚轮监听：仅限顶部时间标尺栏（rulerRef）触发光标锚点缩放，下方轨道恢复正常上下滚动
   const hasAnalysis = Boolean(analysis);
   useEffect(() => {
+    const ruler = rulerRef.current;
     const container = scrollRef.current;
-    if (!container || !hasAnalysis) return;
+    if (!ruler || !container || !hasAnalysis) return;
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -120,9 +122,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       setPxPerSec(nextPx);
     };
 
-    container.addEventListener('wheel', handleWheel, { passive: false });
+    ruler.addEventListener('wheel', handleWheel, { passive: false });
     return () => {
-      container.removeEventListener('wheel', handleWheel);
+      ruler.removeEventListener('wheel', handleWheel);
     };
   }, [hasAnalysis]);
 
@@ -591,13 +593,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               value={Math.round(pxPerSec)}
               onChange={(e) => setPxPerSec(Number(e.target.value))}
               className="studio-slider w-20"
-              title="时间轴缩放（悬停滚轮缩放，Shift+滚轮横向平移）"
+              title="时间轴缩放（悬停顶部标尺栏滚轮缩放，Shift+滚轮横向平移）"
             />
             <button
               type="button"
               onClick={() => setPxPerSec((v) => Math.min(320, Math.round(v * 1.25)))}
               className="rounded p-1 text-slate-400 hover:bg-studio-elevated hover:text-slate-100"
-              title="放大时间轴（悬停滚轮）"
+              title="放大时间轴（悬停顶部标尺栏滚轮缩放）"
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
@@ -623,8 +625,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         <div className="flex flex-1 min-h-0 overflow-hidden">
           {/* 左侧固定轨道标题列 */}
           <div className="flex w-[148px] shrink-0 flex-col border-r border-studio-border bg-[#0d111a] text-[11px] select-none">
-            <div className="flex h-7 items-center px-3 border-b border-studio-border text-[10px] font-mono text-studio-muted">
-              TIMECODE
+            <div className="flex h-7 items-center justify-between px-2.5 border-b border-studio-border text-[10px] font-mono text-studio-muted">
+              <span>TIMECODE</span>
+              <span className="rounded bg-sky-500/12 px-1 py-0.5 font-sans text-[9px] text-sky-300/90">
+                标尺滚轮缩放
+              </span>
             </div>
             <div className="flex h-[84px] flex-col justify-center px-3 border-b border-studio-border">
               <div className="flex items-center gap-1.5 font-medium text-sky-300">
@@ -671,11 +676,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 />
               )}
 
-              {/* 标尺（点击或拖动即可 Scrubbing 同步驱动 VTS 姿态预览） */}
+              {/* 标尺（仅此区域支持滚轮缩放；点击或拖动即可 Scrubbing 同步驱动 VTS 姿态预览） */}
               <div
+                ref={rulerRef}
                 onMouseDown={startScrub}
-                className="relative h-7 cursor-ew-resize border-b border-studio-border bg-[#0d121d] select-none"
-                title="点击或拖动时间标尺实时 Scrubbing 预览 VTS 姿态"
+                className="relative h-7 cursor-ew-resize border-b border-studio-border bg-[#0d121d] select-none hover:bg-[#121928] transition-colors"
+                title="拖动标尺实时预览 VTS 姿态 · 悬停此标尺栏滚动滚轮可缩放时间轴（Shift+滚轮横向平移）"
               >
                 {ticks.map((t) => (
                   <div

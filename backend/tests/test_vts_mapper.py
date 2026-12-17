@@ -9,6 +9,9 @@ import pytest
 from live2d_director.schemas.motion import MotionFrame
 from live2d_director.schemas.vts import (
     ENHANCED_CUSTOM_PARAMETERS,
+    ModelCalibration,
+    ParameterRangeOverride,
+    VisualCenterConfig,
     VTSDriverMode,
     VTSModelCapabilities,
     VTSParameterInfo,
@@ -203,3 +206,143 @@ async def test_enhanced_mode_idempotent_registration_and_9axis_decoupling() -> N
             await client.inject_parameters(mapper.map_frame(frame))
             assert server.get_parameter_value("SimBodyAngleX") == pytest.approx(-8.0)
             assert server.get_parameter_value("SimBrowForm") == pytest.approx(-0.7)
+
+
+@pytest.mark.parametrize("mode", [VTSDriverMode.STANDARD, VTSDriverMode.ENHANCED])
+def test_calibration_parameter_range_overrides_and_hardware_clamping(mode: VTSDriverMode) -> None:
+    """自定义 MouthOpen / EyeOpenLeft / FaceAngleX / SimBodyAngleX Min-Max 覆写与硬件钳位生效。"""
+    caps = VTSModelCapabilities(
+        default_parameters=[
+            VTSParameterInfo(name="MouthOpen", min=0.0, max=1.0, default_value=0.0),
+            VTSParameterInfo(name="EyeOpenLeft", min=0.0, max=1.9, default_value=1.0),
+            VTSParameterInfo(name="EyeOpenRight", min=0.0, max=1.9, default_value=1.0),
+            VTSParameterInfo(name="FaceAngleX", min=-30.0, max=30.0, default_value=0.0),
+            VTSParameterInfo(name="FaceAngleY", min=-30.0, max=30.0, default_value=0.0),
+            VTSParameterInfo(name="FaceAngleZ", min=-30.0, max=30.0, default_value=0.0),
+        ]
+    )
+    calibration = ModelCalibration(
+        model_id="mdl-custom",
+        overrides={
+            # 嘴部输出收敛到 [0.05, 0.75] 并叠加 +0.05 基准偏移
+            "MouthOpen": ParameterRangeOverride(
+                param_id="MouthOpen", enabled=True, out_min=0.05, out_max=0.75, offset=0.05
+            ),
+            # 显式启用 EyeOpenLeft 覆写时，尊重用户自调的 [0.1, 1.35] 适配特殊模型
+            "EyeOpenLeft": ParameterRangeOverride(
+                param_id="EyeOpenLeft", enabled=True, out_min=0.1, out_max=1.35, offset=0.0
+            ),
+            # 禁用状态的 EyeOpenRight 应回退到默认生理防瞪眼上限（1.0）
+            "EyeOpenRight": ParameterRangeOverride(
+                param_id="EyeOpenRight", enabled=False, out_min=0.0, out_max=1.8, offset=0.0
+            ),
+            # FaceAngleX 限制为 [-15, 15]，且测试极端 offset 仍安全钳位在硬件 [-30, 30]
+            "FaceAngleX": ParameterRangeOverride(
+                param_id="FaceAngleX", enabled=True, out_min=-15.0, out_max=15.0, offset=2.0
+            ),
+            "SimBodyAngleX": ParameterRangeOverride(
+                param_id="SimBodyAngleX", enabled=True, out_min=-6.0, out_max=6.0, offset=0.0
+            ),
+        },
+    )
+    mapper = DualModeParameterMapper(mode=mode, capabilities=caps, calibration=calibration)
+
+    # 校验 MouthOpen 与 EyeOpenLeft/Right 覆写结果
+    frame = MotionFrame(
+        mouth_open=0.5,
+        eye_open_left=1.0,
+        eye_open_right=0.82,
+        head_x=1.0,
+        body_x=1.0,
+    )
+    vals = _to_dict(mapper.map_frame(frame))
+    assert vals["MouthOpen"] == pytest.approx(0.05 + 0.5 * 0.70 + 0.05)  # 0.45
+    assert vals["EyeOpenLeft"] == pytest.approx(1.35)
+    assert vals["EyeOpenRight"] == pytest.approx(0.82)
+    assert vals["FaceAngleX"] == pytest.approx(17.0)  # 15.0 + 2.0
+    if mode == VTSDriverMode.ENHANCED:
+        assert vals["SimBodyAngleX"] == pytest.approx(6.0)
+
+    # 覆写超出 VTS 硬件上下界时，最终仍安全钳位在 [bounds.min, bounds.max]
+    extreme_cal = ModelCalibration(
+        overrides={
+            "MouthOpen": ParameterRangeOverride(
+                param_id="MouthOpen", enabled=True, out_min=0.0, out_max=2.5, offset=0.2
+            ),
+            "EyeOpenLeft": ParameterRangeOverride(
+                param_id="EyeOpenLeft", enabled=True, out_min=0.0, out_max=3.0, offset=0.0
+            ),
+        }
+    )
+    mapper.set_calibration(extreme_cal)
+    clamped_vals = _to_dict(mapper.map_frame(MotionFrame(mouth_open=1.0, eye_open_left=1.0)))
+    assert clamped_vals["MouthOpen"] == pytest.approx(1.0)
+    assert clamped_vals["EyeOpenLeft"] == pytest.approx(1.9)
+
+
+@pytest.mark.parametrize("mode", [VTSDriverMode.STANDARD, VTSDriverMode.ENHANCED])
+def test_calibration_visual_center_and_hot_update(mode: VTSDriverMode) -> None:
+    """验证视觉中心 XY、头部基准角与 link_head_to_gaze 联动偏移以及 set_calibration 热更新。"""
+    mapper = DualModeParameterMapper(mode=mode)
+
+    # 初始无偏移时中性帧精准为 0
+    base_vals = _to_dict(mapper.map_frame(MotionFrame.neutral()))
+    assert base_vals["EyeLeftX"] == pytest.approx(0.0)
+    assert base_vals["FaceAngleX"] == pytest.approx(0.0)
+    assert base_vals["FaceAngleY"] == pytest.approx(0.0)
+
+    # 热更新视觉中心（link_head_to_gaze=True）：头角叠加 head_x/y/z + gaze_x*9° / gaze_y*6°
+    cal_linked = ModelCalibration(
+        model_id="mdl-vc",
+        visual_center=VisualCenterConfig(
+            gaze_x=0.4,
+            gaze_y=-0.25,
+            head_x=3.0,
+            head_y=-2.0,
+            head_z=1.5,
+            link_head_to_gaze=True,
+        ),
+    )
+    mapper.set_calibration(cal_linked)
+    assert mapper.calibration.model_id == "mdl-vc"
+
+    linked_vals = _to_dict(mapper.map_frame(MotionFrame.neutral()))
+    assert linked_vals["EyeLeftX"] == pytest.approx(0.4)
+    assert linked_vals["EyeRightX"] == pytest.approx(0.4)
+    assert linked_vals["EyeLeftY"] == pytest.approx(-0.25)
+    assert linked_vals["EyeRightY"] == pytest.approx(-0.25)
+    assert linked_vals["FaceAngleX"] == pytest.approx(3.0 + 0.4 * 9.0)  # 6.6
+    assert linked_vals["FaceAngleY"] == pytest.approx(-2.0 + (-0.25) * 6.0)  # -3.5
+    assert linked_vals["FaceAngleZ"] == pytest.approx(1.5)
+
+    # 视线接近极限时平滑限幅在 [-1, 1] 内
+    extreme_eye = _to_dict(mapper.map_frame(MotionFrame(eye_left_x=0.9, eye_right_x=0.9)))
+    assert 0.85 < extreme_eye["EyeLeftX"] <= 1.0
+    assert 0.85 < extreme_eye["EyeRightX"] <= 1.0
+
+    # 热更新关闭 link_head_to_gaze=False：仅保留显式 head_x/y/z，不再叠加 gaze 联动角度
+    cal_unlinked = ModelCalibration(
+        model_id="mdl-vc",
+        visual_center=VisualCenterConfig(
+            gaze_x=0.4,
+            gaze_y=-0.25,
+            head_x=3.0,
+            head_y=-2.0,
+            head_z=1.5,
+            link_head_to_gaze=False,
+        ),
+    )
+    mapper.set_calibration(cal_unlinked)
+    unlinked_vals = _to_dict(mapper.map_frame(MotionFrame.neutral()))
+    assert unlinked_vals["EyeLeftX"] == pytest.approx(0.4)
+    assert unlinked_vals["FaceAngleX"] == pytest.approx(3.0)
+    assert unlinked_vals["FaceAngleY"] == pytest.approx(-2.0)
+    assert unlinked_vals["FaceAngleZ"] == pytest.approx(1.5)
+
+    # 热更新重置为 None 时立即恢复中性零偏移
+    mapper.set_calibration(None)
+    reset_vals = _to_dict(mapper.map_frame(MotionFrame.neutral()))
+    assert reset_vals["EyeLeftX"] == pytest.approx(0.0)
+    assert reset_vals["FaceAngleX"] == pytest.approx(0.0)
+    assert reset_vals["FaceAngleY"] == pytest.approx(0.0)
+    assert reset_vals["FaceAngleZ"] == pytest.approx(0.0)

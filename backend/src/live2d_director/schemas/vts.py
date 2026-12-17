@@ -148,6 +148,45 @@ class ParameterBindingCheckItem(BaseModel):
     registered: bool = Field(default=False, description="是否已在当前 VTS 会话中成功注册")
 
 
+class ParameterRangeOverride(BaseModel):
+    """单个 VTS 参数的用户实时输出范围校准与偏移覆写。"""
+
+    param_id: str = Field(..., min_length=1, description="目标 VTS Input Parameter 名称")
+    enabled: bool = Field(default=True, description="是否启用该参数覆写")
+    out_min: float = Field(..., description="校准后的输出下限")
+    out_max: float = Field(..., description="校准后的输出上限")
+    offset: float = Field(default=0.0, description="输出基准附加偏移量")
+
+    @model_validator(mode="after")
+    def validate_output_bounds(self) -> ParameterRangeOverride:
+        if self.out_min > self.out_max:
+            raise ValueError(
+                f"参数校准 '{self.param_id}' 的 out_min ({self.out_min}) 不能大于 out_max ({self.out_max})"
+            )
+        return self
+
+
+class VisualCenterConfig(BaseModel):
+    """模型视觉注视中心与基础头姿偏移校准配置。"""
+
+    gaze_x: float = Field(default=0.0, ge=-0.6, le=0.6, description="水平视觉中心偏移 [-0.6, 0.6]")
+    gaze_y: float = Field(default=0.0, ge=-0.6, le=0.6, description="垂直视觉中心偏移 [-0.6, 0.6]")
+    head_x: float = Field(default=0.0, ge=-15.0, le=15.0, description="头部水平基准偏角（度）")
+    head_y: float = Field(default=0.0, ge=-15.0, le=15.0, description="头部俯仰基准偏角（度）")
+    head_z: float = Field(default=0.0, ge=-15.0, le=15.0, description="头部歪头基准偏角（度）")
+    link_head_to_gaze: bool = Field(
+        default=True, description="是否随视觉中心偏移联动微调头部朝向"
+    )
+
+
+class ModelCalibration(BaseModel):
+    """按模型维度的实时参数范围校准与视觉中心配置。"""
+
+    model_id: str = Field(default="default", min_length=1, description="目标 VTS 模型 ID")
+    visual_center: VisualCenterConfig = Field(default_factory=VisualCenterConfig)
+    overrides: dict[str, ParameterRangeOverride] = Field(default_factory=dict)
+
+
 # 独立九轴 + VBridger 精细口型增强模式的全部自定义参数规范
 ENHANCED_CUSTOM_PARAMETERS: tuple[CustomParameterSpec, ...] = (
     CustomParameterSpec(

@@ -1,11 +1,16 @@
-"""生理眨眼与 VOR 前庭眼动反射 + 微扫视引擎。
+"""生理眨眼与强镜头聚焦 VOR 眼动引擎。
 
-彻底杜绝“定时机械眨眼”与“死鱼眼”：
-- 对数正态非均匀眨眼间隔（均值 ~3.4s），~12% 概率自然连眨（double-blink）；
-- 快闭（~75ms，二次缓入）+ 慢睁（~160ms，指数缓出）非对称生理曲线，左右眼带 10–18ms 异步微差；
-- 头部快速大幅转向自动触发协同眨眼；笑度升高自动压低睁眼上限（笑眼）；
-  唱歌 ``eyes_closed_singing`` 或高音深情段平滑闭眼/半眯眼；
-- 基于 ``GazeEvent`` 的 ~45ms 快速扫视 + 凝视微漂移 + 反向 VOR 补偿（演说强交流 / 唱歌适度沉浸）。
+针对实机 VTube Studio 面捕手感深度调校：
+- **强镜头聚焦防眼神乱飘**：收敛目标视线偏角（±0.18~0.26，拒绝眼角翻白眼）、微扫视紧贴当前焦点
+  （±0.015~0.045、间隔 1.4–3.4s）、大幅收敛漂移与震颤并强化 VOR 镜头锁定；
+- **三段式真实停顿眨眼 + 双目同步**：
+  1. 平滑余弦闭合相（62–76ms）
+  2. 谷底完全闭合停顿相（Bottom Dwell 26–42ms，约 2 帧实打实闭严防 VTS 平滑吞成抽搐）
+  3. 柔和弹性睁开相（130–165ms）
+  左右眼异步收紧至 0–4ms（同帧开合防大小眼）、幅值差 ±0.008、防抽搐最小间距 0.85s、
+  高阈值（2.1）转头协同眨眼；
+- **眼睑-视线垂直联动 + 神态微呼应**：向下看自然微垂上眼睑（-0.095*|y|），向上看/句首重音/微笑
+  细腻呼应眼睑开合，彻底消除“眼珠动眼皮不动”的塑料呆滞感，同时严守睁眼硬顶 <= 0.90 防瞪眼。
 """
 
 from __future__ import annotations
@@ -32,23 +37,24 @@ from live2d_director.schemas.script import (
     PerformanceScript,
 )
 
-# 视线焦点方位映射表：(eye_x, eye_y) 归一化目标坐标
+# 克制自然的视线焦点目标坐标（收敛至 Live2D 眼眶自然注视区，杜绝 ±0.6 眼角翻白眼）
 _GAZE_TARGET_COORDS: dict[GazeTarget, tuple[float, float]] = {
     GazeTarget.CAMERA: (0.0, 0.0),
-    GazeTarget.UP_LEFT: (-0.58, 0.48),
-    GazeTarget.UP_RIGHT: (0.58, 0.48),
-    GazeTarget.DOWN_LYRICS: (0.0, -0.52),
-    GazeTarget.LEFT: (-0.68, 0.0),
-    GazeTarget.RIGHT: (0.68, 0.0),
+    GazeTarget.UP_LEFT: (-0.22, 0.18),
+    GazeTarget.UP_RIGHT: (0.22, 0.18),
+    GazeTarget.DOWN_LYRICS: (0.0, -0.24),
+    GazeTarget.LEFT: (-0.26, 0.0),
+    GazeTarget.RIGHT: (0.26, 0.0),
 }
 
 
 @dataclass(frozen=True)
 class BlinkRecord:
-    """单次生理眨眼记录（便于统计检验与调试可视化）。"""
+    """单次三段式生理眨眼记录（便于统计检验与调试可视化）。"""
 
     time: float
     close_duration_s: float
+    dwell_duration_s: float
     open_duration_s: float
     is_double: bool
     is_head_coupled: bool
@@ -69,13 +75,13 @@ class EyeOutput:
 
 
 class EyeEngine:
-    """生理眨眼与 VOR 眼神微扫视合成引擎。"""
+    """生理三段停顿眨眼、强镜头聚焦 VOR 与眼睑视线联动引擎。"""
 
     def __init__(
         self,
-        lognormal_sigma: float = 0.46,
+        lognormal_sigma: float = 0.44,
         saccade_duration_s: float = 0.045,
-        head_turn_blink_speed: float = 1.35,
+        head_turn_blink_speed: float = 2.1,
     ) -> None:
         self.lognormal_sigma = float(lognormal_sigma)
         self.saccade_duration_s = float(saccade_duration_s)
@@ -118,7 +124,7 @@ class EyeEngine:
         s_blink, s_micro, s_asym, s_gaze, s_tremor = derive_child_seeds(seed + 1701, 5)
         rng = np.random.default_rng(s_blink)
 
-        # 1. 计算头部瞬时角速度（用于检测大幅快速转头触发协同眨眼）
+        # 1. 计算头部瞬时角速度（仅真正大幅急转头 speed >= 2.1 时触发协同眨眼）
         dhx = np.gradient(head_x, dt) if num_frames > 1 else np.zeros(num_frames, dtype=np.float64)
         dhy = np.gradient(head_y, dt) if num_frames > 1 else np.zeros(num_frames, dtype=np.float64)
         head_speed = np.hypot(dhx, dhy)
@@ -133,62 +139,7 @@ class EyeEngine:
             emotion_tender_sad=emotion_tender_sad,
         )
 
-        # 3. 调度对数正态非均匀眨眼 + 连眨 + 大幅转头协同眨眼
-        blink_records = self._schedule_blinks(
-            duration=duration,
-            times=times,
-            dt=dt,
-            preset=preset,
-            head_speed=head_speed,
-            voluntary_close=voluntary_close,
-            emotion_arousal=emotion_arousal,
-            rng=rng,
-        )
-
-        # 4. 渲染左右眼非对称生理眨眼曲线（快闭 ~75ms 二次缓入 + 慢睁 ~160ms 指数缓出）
-        blink_left, blink_right = self._render_blink_curves(
-            times=times,
-            blink_records=blink_records,
-            rng=rng,
-        )
-
-        # 5. 计算睁眼上限：以 preset.eye_open_ceiling 为自然放松基准（0.74–0.84），
-        #    笑眼压低 + 惊讶仅轻柔微亮（+0.06）+ 极柔和微波动（±0.02），严格硬顶 <= 0.90 杜绝瞪眼
-        eye_micro = PerlinNoise1D(s_micro).fbm(times, base_freq=0.32, octaves=2)
-        smile_excess = np.clip((mouth_smile - 0.50) * 2.0, 0.0, 1.0)
-        squint_from_smile = preset.smile_eye_squint * smile_excess
-
-        ceiling_base = float(np.clip(preset.eye_open_ceiling, 0.70, 0.86))
-        base_ceiling = ceiling_base + 0.02 * (0.4 + 0.6 * rand) * eye_micro - squint_from_smile
-        if emotion_surprise is not None and len(emotion_surprise) == num_frames:
-            base_ceiling = base_ceiling + 0.06 * emotion_surprise
-        base_ceiling = np.clip(base_ceiling, 0.48, 0.89)
-
-        # 缓慢随机演变的左右眼睑微差（randomness=0 时趋于对称，随 randomness 柔和增强）
-        if rand > 0.0:
-            lr_eye_asym = OrnsteinUhlenbeckProcess(
-                tau_s=13.0, sigma=0.032 * rand, seed=s_asym
-            ).generate(num_frames, fps=fps)
-        else:
-            lr_eye_asym = np.zeros(num_frames, dtype=np.float64)
-
-        # 叠加唱歌闭眼/深情半眯眼，并严格限制双目睁眼上限绝不超过 0.90
-        open_target_l = np.clip(
-            (base_ceiling + 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
-            0.0,
-            0.90,
-        )
-        open_target_r = np.clip(
-            (base_ceiling - 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
-            0.0,
-            0.90,
-        )
-
-        # 与眨眼闭合深度融合（眨眼乘性压低当前睁眼值）
-        eye_open_left = np.clip(open_target_l * (1.0 - blink_left), 0.0, 0.90)
-        eye_open_right = np.clip(open_target_r * (1.0 - blink_right), 0.0, 0.90)
-
-        # 6. 生成视线轨迹：GazeEvent 快速扫视（~45ms）+ 微扫视 + 凝视漂移 + 1/f 微震颤 + 反向 VOR 补偿
+        # 3. 先生成强聚焦视线与 VOR 轨迹（供后续眼睑-视线垂直联动直接读取 combined_y）
         eye_left_x, eye_left_y, eye_right_x, eye_right_y = self._synthesize_gaze_and_vor(
             analysis=analysis,
             script=script,
@@ -204,6 +155,82 @@ class EyeEngine:
             spontaneous_gaze_x=spontaneous_gaze_x,
             spontaneous_gaze_y=spontaneous_gaze_y,
         )
+
+        # 4. 调度对数正态非均匀眨眼 + 低频自然连眨 + 大幅急转头协同眨眼
+        blink_records = self._schedule_blinks(
+            duration=duration,
+            times=times,
+            dt=dt,
+            preset=preset,
+            head_speed=head_speed,
+            voluntary_close=voluntary_close,
+            emotion_arousal=emotion_arousal,
+            rng=rng,
+        )
+
+        # 5. 渲染双目同步三段式生理眨眼曲线（平滑闭 + 26–42ms 谷底完全闭合停顿 + 柔和弹开）
+        blink_left, blink_right = self._render_blink_curves(
+            times=times,
+            blink_records=blink_records,
+            rng=rng,
+        )
+
+        # 6. 生理眼睑-视线垂直联动 + 笑眼 + 声学神态微呼应（严格硬顶 <= 0.90 防瞪眼）
+        eye_micro = PerlinNoise1D(s_micro).fbm(times, base_freq=0.30, octaves=2)
+        smile_excess = np.clip((mouth_smile - 0.50) * 2.0, 0.0, 1.0)
+        squint_from_smile = preset.smile_eye_squint * smile_excess
+
+        # 视线垂直联动：向下看（y < 0）上眼睑自然微垂，向上微望（y > 0）上眼睑轻提
+        gaze_y_avg = 0.5 * (eye_left_y + eye_right_y)
+        eyelid_gaze_coupling = (
+            -0.095 * np.maximum(0.0, -gaze_y_avg) + 0.045 * np.maximum(0.0, gaze_y_avg)
+        )
+        eyelid_gaze_coupling = SecondOrderFilter(f=6.5, zeta=0.95, r=0.0).process_array(
+            eyelid_gaze_coupling, dt=dt
+        )
+
+        # 句首重音/发声瞬间极柔和神态微亮（消除眼皮纹丝不动的塑料呆滞感）
+        vocal_accent = np.zeros(num_frames, dtype=np.float64)
+        if len(analysis.acoustic.rms_norm) >= num_frames:
+            rms = np.clip(np.asarray(analysis.acoustic.rms_norm[:num_frames], dtype=np.float64), 0.0, 1.0)
+            fast_rms = asymmetric_smooth(rms, dt=dt, attack_s=0.04, release_s=0.18)
+            slow_rms = asymmetric_smooth(rms, dt=dt, attack_s=0.25, release_s=0.45)
+            vocal_accent = np.clip(fast_rms - slow_rms, 0.0, 1.0) * 0.030
+
+        ceiling_base = float(np.clip(preset.eye_open_ceiling, 0.70, 0.86))
+        base_ceiling = (
+            ceiling_base
+            + 0.018 * (0.4 + 0.6 * rand) * eye_micro
+            - squint_from_smile
+            + eyelid_gaze_coupling
+            + vocal_accent
+        )
+        if emotion_surprise is not None and len(emotion_surprise) == num_frames:
+            base_ceiling = base_ceiling + 0.06 * emotion_surprise
+        base_ceiling = np.clip(base_ceiling, 0.45, 0.89)
+
+        # 缓慢随机演变的克制左右眼睑微差（保持自然灵动而非大小眼抽搐）
+        if rand > 0.0:
+            lr_eye_asym = OrnsteinUhlenbeckProcess(
+                tau_s=14.0, sigma=0.024 * rand, seed=s_asym
+            ).generate(num_frames, fps=fps)
+        else:
+            lr_eye_asym = np.zeros(num_frames, dtype=np.float64)
+
+        open_target_l = np.clip(
+            (base_ceiling + 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
+            0.0,
+            0.90,
+        )
+        open_target_r = np.clip(
+            (base_ceiling - 0.5 * lr_eye_asym) * (1.0 - 0.95 * voluntary_close),
+            0.0,
+            0.90,
+        )
+
+        # 与三段式眨眼闭合度融合
+        eye_open_left = np.clip(open_target_l * (1.0 - blink_left), 0.0, 0.90)
+        eye_open_right = np.clip(open_target_r * (1.0 - blink_right), 0.0, 0.90)
 
         return EyeOutput(
             eye_open_left=eye_open_left,
@@ -228,7 +255,6 @@ class EyeEngine:
         n = times.shape[0]
         raw_close = np.zeros(n, dtype=np.float64)
 
-        # 来自剧本的显式闭眼歌唱意图
         for ges in script.gestures:
             if ges.intent != GestureIntent.EYES_CLOSED_SINGING:
                 continue
@@ -236,7 +262,6 @@ class EyeEngine:
             if np.any(mask):
                 raw_close[mask] = np.maximum(raw_close[mask], 0.92 * float(ges.intensity))
 
-        # 唱歌模式下高音深情长音段自然柔和半眯眼/闭眼
         is_singing = analysis.mode == AudioMode.SINGING or script.mode == AudioMode.SINGING
         if is_singing and preset.singing_eye_close_tendency > 0.05:
             ac = analysis.acoustic
@@ -256,7 +281,6 @@ class EyeEngine:
                     if emotion_tender_sad is not None and len(emotion_tender_sad) == n
                     else 0.0
                 )
-                # 仅在持续高音/颤音时温柔闭目或半眯
                 sustained = asymmetric_smooth(
                     high_note * (0.65 + 0.35 * vib) + tender_boost * np.clip(rms, 0.0, 1.0) * 0.45,
                     dt=dt,
@@ -266,7 +290,6 @@ class EyeEngine:
                 auto_close = np.clip(sustained * preset.singing_eye_close_tendency * 0.72, 0.0, 0.78)
                 raw_close = np.maximum(raw_close, auto_close)
 
-        # 平滑过渡：闭眼 0.20s，舒缓睁开 0.28s
         return np.clip(
             asymmetric_smooth(raw_close, dt=dt, attack_s=0.20, release_s=0.28),
             0.0,
@@ -284,19 +307,18 @@ class EyeEngine:
         emotion_arousal: FloatArray | None,
         rng: np.random.Generator,
     ) -> list[BlinkRecord]:
-        """生成对数正态间隔眨眼、自然连眨及头部大幅快速转向协同眨眼事件表。"""
+        """生成对数正态间隔眨眼、低频自然连眨及大幅急转头协同眨眼事件表。"""
         n = times.shape[0]
-        mean_interval = max(1.0, float(preset.blink_mean_interval_s))
+        mean_interval = max(1.2, float(preset.blink_mean_interval_s))
         sigma = self.lognormal_sigma
         mu = math.log(mean_interval) - 0.5 * sigma * sigma
 
         records: list[BlinkRecord] = []
-        # 首次眨眼在 0.6s ~ mean_interval * 0.85 之间自然发生
-        first_wait = float(np.clip(rng.lognormal(mu, sigma) * 0.65, 0.45, max(1.2, mean_interval)))
+        first_wait = float(np.clip(rng.lognormal(mu, sigma) * 0.65, 0.55, max(1.4, mean_interval)))
         next_blink_t = first_wait
         last_blink_t = -10.0
 
-        # 预先找出头部快速大幅转向峰值候选时刻（冷却 0.7s）
+        # 仅检测真正大幅快速转头峰值（冷却 1.1s 防连环狂眨）
         head_turn_times: list[float] = []
         last_turn_t = -10.0
         for i in range(1, n - 1):
@@ -305,76 +327,71 @@ class EyeEngine:
                 spd >= self.head_turn_blink_speed
                 and spd >= float(head_speed[i - 1])
                 and spd >= float(head_speed[i + 1])
-                and (times[i] - last_turn_t) >= 0.75
+                and (times[i] - last_turn_t) >= 1.10
             ):
                 head_turn_times.append(float(times[i]))
                 last_turn_t = float(times[i])
 
         turn_idx = 0
-        min_gap_s = 0.48
+        min_gap_s = 0.85
+        double_prob = float(np.clip(preset.double_blink_prob, 0.0, 0.12))
 
         def _make_record(t_blink: float, is_double: bool, is_head_coupled: bool) -> BlinkRecord:
-            # 快闭 ~75ms（68-84ms），慢睁 ~160ms（142-186ms）
-            close_dur = float(rng.uniform(0.068, 0.084))
-            open_dur = float(rng.uniform(0.145, 0.185))
-            # 左右眼 10–22ms 动态微异步（随 randomness 扩展至最高 22ms，方向自然演变）
-            rand = float(np.clip(preset.randomness, 0.0, 1.0))
-            max_async = 0.014 + 0.008 * rand  # randomness=0 -> 10-14ms; 0.5 -> 10-18ms; 1.0 -> 10-22ms
+            # 三段式生理眨眼：快闭 62–76ms + 谷底完全闭合停顿 26–42ms + 柔和睁开 130–165ms
+            close_dur = float(rng.uniform(0.062, 0.076))
+            dwell_dur = float(rng.uniform(0.026, 0.042))
+            open_dur = float(rng.uniform(0.130, 0.165))
+            # 双目几乎同步（0–4ms 极微自然感，保证 60fps 同帧开合杜绝大小眼抽搐）
             lr_sign = 1.0 if rng.random() < 0.5 else -1.0
-            lr_offset = lr_sign * float(rng.uniform(0.010, max_async))
+            lr_offset = lr_sign * float(rng.uniform(0.0, 0.004))
             return BlinkRecord(
                 time=t_blink,
                 close_duration_s=close_dur,
+                dwell_duration_s=dwell_dur,
                 open_duration_s=open_dur,
                 is_double=is_double,
                 is_head_coupled=is_head_coupled,
                 lr_offset_s=lr_offset,
             )
 
-        while next_blink_t < duration - 0.12 or turn_idx < len(head_turn_times):
-            # 判断下一个到来的是自然对数正态眨眼，还是头部快速转向协同眨眼
+        while next_blink_t < duration - 0.18 or turn_idx < len(head_turn_times):
             has_turn = turn_idx < len(head_turn_times)
             turn_t = head_turn_times[turn_idx] if has_turn else float("inf")
 
-            if has_turn and turn_t < next_blink_t and turn_t < duration - 0.12:
+            if has_turn and turn_t < next_blink_t and turn_t < duration - 0.18:
                 turn_idx += 1
                 f_idx = min(n - 1, max(0, int(round(turn_t / dt))))
-                # 头部快速转头且距上次眨眼足够久、且当前未主动闭眼时，高概率触发协同眨眼
                 if (turn_t - last_blink_t) >= min_gap_s and voluntary_close[f_idx] < 0.55:
                     records.append(_make_record(turn_t, is_double=False, is_head_coupled=True))
                     last_blink_t = turn_t
-                    # 协同眨眼后顺延下一次自然眨眼间隔
-                    interval = float(np.clip(rng.lognormal(mu, sigma), 0.70, 11.5))
+                    interval = float(np.clip(rng.lognormal(mu, sigma), 0.95, 11.5))
                     next_blink_t = turn_t + interval
                 continue
 
-            if next_blink_t >= duration - 0.12:
+            if next_blink_t >= duration - 0.18:
                 break
 
             t_cur = next_blink_t
             f_idx = min(n - 1, max(0, int(round(t_cur / dt))))
 
-            # 若当前处于主动深度闭眼段则跳过此次自然眨眼
             if voluntary_close[f_idx] < 0.65 and (t_cur - last_blink_t) >= min_gap_s:
                 records.append(_make_record(t_cur, is_double=False, is_head_coupled=False))
                 last_blink_t = t_cur
 
-                # ~12% 概率自然连眨（double-blink），间隔 0.23–0.32s
-                if rng.random() < preset.double_blink_prob:
-                    t_second = t_cur + float(rng.uniform(0.23, 0.32))
-                    if t_second < duration - 0.15:
+                # ~8% 概率自然连眨（间隔 0.32–0.42s，节奏舒缓不抽搐）
+                if rng.random() < double_prob:
+                    t_second = t_cur + float(rng.uniform(0.32, 0.42))
+                    if t_second < duration - 0.22:
                         f2 = min(n - 1, max(0, int(round(t_second / dt))))
                         if voluntary_close[f2] < 0.65:
                             records.append(_make_record(t_second, is_double=True, is_head_coupled=False))
                             last_blink_t = t_second
 
-            # 采样下一次对数正态眨眼间隔，并受当前情绪唤醒度轻度调节
-            interval = float(np.clip(rng.lognormal(mu, sigma), 0.70, 11.5))
+            interval = float(np.clip(rng.lognormal(mu, sigma), 0.95, 11.5))
             if emotion_arousal is not None and len(emotion_arousal) == n:
                 arousal = float(emotion_arousal[f_idx])
-                # 紧张/高唤醒略微加快眨眼（最多缩短 18%），沉静/专注略微放慢
-                rate_mod = 1.0 + 0.18 * (arousal - 0.5)
-                interval = interval / max(0.78, min(1.25, rate_mod))
+                rate_mod = 1.0 + 0.16 * (arousal - 0.5)
+                interval = interval / max(0.80, min(1.22, rate_mod))
 
             next_blink_t = last_blink_t + interval
 
@@ -386,7 +403,7 @@ class EyeEngine:
         blink_records: list[BlinkRecord],
         rng: np.random.Generator,
     ) -> tuple[FloatArray, FloatArray]:
-        """渲染左右眼非对称眨眼闭合度曲线（0=睁开，1=完全闭合）。"""
+        """渲染双目同步三段式生理眨眼闭合度曲线（平滑闭 + 谷底完全闭合停顿 + 柔和弹开）。"""
         n = times.shape[0]
         blink_l = np.zeros(n, dtype=np.float64)
         blink_r = np.zeros(n, dtype=np.float64)
@@ -394,21 +411,23 @@ class EyeEngine:
             return blink_l, blink_r
 
         dt = float(times[1] - times[0]) if n > 1 else 1.0 / 60.0
-        exp_k = 3.8
+        exp_k = 3.4
         exp_norm = 1.0 - math.exp(-exp_k)
 
         for rec in blink_records:
-            # 连眨第二下略柔和（90%~96% 闭合），主眨眼 97%~100% 闭合
-            base_amp = float(rng.uniform(0.88, 0.96) if rec.is_double else rng.uniform(0.97, 1.00))
-            amp_diff = float(rng.uniform(-0.025, 0.025))
-            amp_l = min(1.0, max(0.82, base_amp + amp_diff * 0.5))
-            amp_r = min(1.0, max(0.82, base_amp - amp_diff * 0.5))
+            # 主眨眼实打实闭严（0.992~1.0），连眨第二下略轻柔（0.94~0.98）；左右幅值差收紧至 ±0.008
+            base_amp = float(rng.uniform(0.94, 0.98) if rec.is_double else rng.uniform(0.992, 1.00))
+            amp_diff = float(rng.uniform(-0.008, 0.008))
+            amp_l = min(1.0, max(0.90, base_amp + amp_diff * 0.5))
+            amp_r = min(1.0, max(0.90, base_amp - amp_diff * 0.5))
 
             t_l = rec.time
             t_r = rec.time + rec.lr_offset_s
             c_dur = rec.close_duration_s
+            d_dur = rec.dwell_duration_s
             o_dur = rec.open_duration_s
-            total_dur = c_dur + o_dur
+            cd_end = c_dur + d_dur
+            total_dur = cd_end + o_dur
 
             for target_arr, t_start, amp in ((blink_l, t_l, amp_l), (blink_r, t_r, amp_r)):
                 i0 = max(0, int(math.floor(t_start / dt)))
@@ -418,18 +437,26 @@ class EyeEngine:
                 rel = times[i0:i1] - t_start
                 curve = np.zeros_like(rel)
 
-                # 闭眼相：二次缓入（u^2，快速有力闭合）
+                # 第 1 段：快速平滑闭合相（余弦缓入缓出 0.5*(1 - cos(pi*u))）
                 closing = (rel >= 0.0) & (rel < c_dur)
                 if np.any(closing):
                     u = rel[closing] / c_dur
-                    curve[closing] = (u * u) * amp
+                    curve[closing] = 0.5 * (1.0 - np.cos(math.pi * u)) * amp
 
-                # 睁眼相：指数缓出（1 - (1 - exp(-k*v)) / (1 - exp(-k))，柔缓回弹）
-                opening = (rel >= c_dur) & (rel <= total_dur)
+                # 第 2 段：谷底完全闭合停顿相（Bottom Dwell，约 2 帧保持闭严防被 VTS 吞成抽搐）
+                dwelling = (rel >= c_dur) & (rel < cd_end)
+                if np.any(dwelling):
+                    curve[dwelling] = amp
+
+                # 第 3 段：柔和弹性睁开相（平滑指数缓出回弹）
+                opening = (rel >= cd_end) & (rel <= total_dur)
                 if np.any(opening):
-                    v = (rel[opening] - c_dur) / o_dur
-                    open_progress = (1.0 - np.exp(-exp_k * v)) / exp_norm
-                    curve[opening] = (1.0 - open_progress) * amp
+                    v = (rel[opening] - cd_end) / o_dur
+                    # 结合轻微余弦起步避免停顿出口折角，随后指数缓出柔顺回位
+                    smooth_v = 0.25 * (0.5 * (1.0 - np.cos(math.pi * v))) + 0.75 * (
+                        (1.0 - np.exp(-exp_k * v)) / exp_norm
+                    )
+                    curve[opening] = (1.0 - smooth_v) * amp
 
                 target_arr[i0:i1] = np.maximum(target_arr[i0:i1], curve)
 
@@ -451,27 +478,25 @@ class EyeEngine:
         spontaneous_gaze_x: FloatArray | None = None,
         spontaneous_gaze_y: FloatArray | None = None,
     ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-        """融合 GazeEvent 快速扫视（~45ms）、微扫视、凝视漂移与 VOR 反向补偿。"""
+        """融合强镜头聚焦 GazeEvent、克制微扫视、低幅漂移与强化 VOR 镜头锁定。"""
         n = times.shape[0]
         duration = n * dt
 
-        # 1. 目标视线序列（来自 GazeEvent 与 LOOK_AWAY_THINK 意图）
+        # 1. 目标视线序列（收敛偏角在自然注视区 ±0.26 内，绝不翻白眼）
         raw_gx = np.zeros(n, dtype=np.float64)
         raw_gy = np.zeros(n, dtype=np.float64)
         camera_focus = np.ones(n, dtype=np.float64)
 
-        # 思考移开视线意图（较低优先级，可被显式 GazeEvent 覆盖）
         for idx, ges in enumerate(script.gestures):
             if ges.intent != GestureIntent.LOOK_AWAY_THINK:
                 continue
             mask = (times >= ges.start) & (times <= ges.end)
             if np.any(mask):
                 dir_x = float(ges.direction) if abs(ges.direction) > 0.1 else (1.0 if idx % 2 == 0 else -1.0)
-                raw_gx[mask] = 0.48 * dir_x * float(ges.intensity)
-                raw_gy[mask] = 0.36 * float(ges.intensity)
-                camera_focus[mask] = 1.0 - 0.65 * float(ges.intensity)
+                raw_gx[mask] = 0.20 * dir_x * float(ges.intensity)
+                raw_gy[mask] = 0.14 * float(ges.intensity)
+                camera_focus[mask] = np.clip(1.0 - 0.55 * float(ges.intensity), 0.40, 1.0)
 
-        # 显式 GazeEvent
         for ev in sorted(script.gaze, key=lambda e: e.start):
             tx, ty = _GAZE_TARGET_COORDS.get(ev.target, (0.0, 0.0))
             strength = float(ev.strength)
@@ -482,27 +507,27 @@ class EyeEngine:
                 if ev.target == GazeTarget.CAMERA:
                     camera_focus[mask] = 1.0
                 else:
-                    camera_focus[mask] = np.clip(1.0 - 0.70 * strength, 0.25, 1.0)
+                    camera_focus[mask] = np.clip(1.0 - 0.55 * strength, 0.40, 1.0)
 
-        # 2. 生成快速生理微扫视（Micro-saccades）阶跃序列
+        # 2. 克制聚焦微扫视（72% 回归中心 ±0.015，其余 ±0.020~0.045，间隔 1.4–3.4s 绝不乱跳）
         micro_x = np.zeros(n, dtype=np.float64)
         micro_y = np.zeros(n, dtype=np.float64)
         gaze_act = float(preset.gaze_activity)
         if gaze_act > 0.02:
-            t_ms = float(rng.uniform(0.35, 1.15))
-            cur_mx = 0.0
-            cur_my = 0.0
+            act_scale = min(1.05, max(0.35, gaze_act))
+            t_ms = float(rng.uniform(0.8, 1.8))
             saccade_points: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)]
             while t_ms < duration:
-                # 多数时间围绕注视点小幅微跳，偶尔回归中心保持自然眼神接触
-                if rng.random() < 0.38:
-                    cur_mx = float(rng.uniform(-0.025, 0.025)) * gaze_act
-                    cur_my = float(rng.uniform(-0.020, 0.020)) * gaze_act
+                if rng.random() < 0.72:
+                    cur_mx = float(rng.uniform(-0.015, 0.015)) * act_scale
+                    cur_my = float(rng.uniform(-0.012, 0.012)) * act_scale
                 else:
-                    cur_mx = float(rng.uniform(-0.11, 0.11)) * gaze_act
-                    cur_my = float(rng.uniform(-0.08, 0.08)) * gaze_act
+                    sx = 1.0 if rng.random() < 0.5 else -1.0
+                    sy = 1.0 if rng.random() < 0.5 else -1.0
+                    cur_mx = sx * float(rng.uniform(0.020, 0.045)) * act_scale
+                    cur_my = sy * float(rng.uniform(0.015, 0.032)) * act_scale
                 saccade_points.append((t_ms, cur_mx, cur_my))
-                t_ms += float(rng.uniform(0.75, 2.35)) / max(0.45, gaze_act)
+                t_ms += float(rng.uniform(1.4, 3.4)) / max(0.65, min(1.25, gaze_act))
 
             for idx, (t_start, mx, my) in enumerate(saccade_points):
                 t_end = saccade_points[idx + 1][0] if idx + 1 < len(saccade_points) else duration + dt
@@ -512,8 +537,8 @@ class EyeEngine:
                     micro_x[i0:i1] = mx
                     micro_y[i0:i1] = my
 
-        # 3. 弹道快速扫视滤波（~45ms 到达目标，自然频率 ~11Hz 临界阻尼）
-        saccade_freq = 0.50 / max(0.025, self.saccade_duration_s)  # ~11.1Hz -> ~45ms 90% 上升时间
+        # 3. 弹道快速扫视滤波（~45ms 平滑到达焦点）
+        saccade_freq = 0.50 / max(0.025, self.saccade_duration_s)
         target_x = raw_gx + micro_x
         target_y = raw_gy + micro_y
         if spontaneous_gaze_x is not None and len(spontaneous_gaze_x) == n:
@@ -523,37 +548,34 @@ class EyeEngine:
         gaze_x = SecondOrderFilter(f=saccade_freq, zeta=0.96, r=0.10).process_array(target_x, dt=dt)
         gaze_y = SecondOrderFilter(f=saccade_freq, zeta=0.96, r=0.10).process_array(target_y, dt=dt)
 
-        # 4. 凝视有机微漂移 + 低通 <3Hz 1/f 生理眼动微震颤（消除锁定死线，严禁高频毛刺）
+        # 4. 大幅收敛（约 60%）的凝视微漂移与 <3Hz 1/f 生理微震颤，确保视线稳稳有焦点
         rand = float(np.clip(preset.randomness, 0.0, 1.0))
-        drift_x = PerlinNoise1D(seed + 761).fbm(times, base_freq=0.22, octaves=2) * 0.045 * gaze_act
-        drift_y = PerlinNoise1D(seed + 787).fbm(times, base_freq=0.19, octaves=2) * 0.035 * gaze_act
+        drift_x = PerlinNoise1D(seed + 761).fbm(times, base_freq=0.18, octaves=2) * 0.016 * gaze_act
+        drift_y = PerlinNoise1D(seed + 787).fbm(times, base_freq=0.16, octaves=2) * 0.013 * gaze_act
         if rand > 0.0:
             fps_val = 1.0 / dt
-            tx = PinkNoise1F(cutoff_hz=2.5, seed=tremor_seed).generate(n, fps=fps_val) * 0.028 * rand
-            ty = PinkNoise1F(cutoff_hz=2.5, seed=tremor_seed + 19).generate(n, fps=fps_val) * 0.022 * rand
+            tx = PinkNoise1F(cutoff_hz=2.4, seed=tremor_seed).generate(n, fps=fps_val) * 0.010 * rand
+            ty = PinkNoise1F(cutoff_hz=2.4, seed=tremor_seed + 19).generate(n, fps=fps_val) * 0.008 * rand
             drift_x = drift_x + tx
             drift_y = drift_y + ty
 
-        # 5. VOR 前庭眼动反射反向补偿
-        # 头部向右转 (head_x > 0) -> 眼球向左补偿 (vor_x < 0)，保持与观众眼神交流
-        # 头部向上仰 (head_y > 0) -> 眼球向下补偿 (vor_y < 0)
+        # 5. 强化 VOR 前庭眼动反射反向镜头锁定
         is_singing = analysis.mode == AudioMode.SINGING or script.mode == AudioMode.SINGING
-        mode_vor_scale = 0.88 if is_singing else 1.05
-        vor_gain = np.clip(preset.vor_gain * mode_vor_scale, 0.15, 0.92)
-        # 闭眼或主动移开视线时适度减弱 VOR
-        vor_weight = vor_gain * camera_focus * (1.0 - 0.75 * voluntary_close)
+        mode_vor_scale = 0.94 if is_singing else 1.08
+        vor_gain = np.clip(preset.vor_gain * mode_vor_scale, 0.25, 0.94)
+        vor_weight = vor_gain * camera_focus * (1.0 - 0.72 * voluntary_close)
 
         vor_x = -vor_weight * head_x
-        vor_y = -vor_weight * 0.85 * head_y
+        vor_y = -vor_weight * 0.86 * head_y
 
         combined_x = gaze_x + drift_x + vor_x
         combined_y = gaze_y + drift_y + vor_y
 
-        # 极微弱双眼有机视差（不产生斗鸡眼，同时消除机械完全同步）
-        vergence = PerlinNoise1D(seed + 811).fbm(times, base_freq=0.15, octaves=2) * 0.012
+        # 双目极紧密汇聚（0.004 微差，保证双目聚焦同一点不显涣散）
+        vergence = PerlinNoise1D(seed + 811).fbm(times, base_freq=0.15, octaves=2) * 0.004
         eye_left_x = np.clip(combined_x + vergence, -1.0, 1.0)
         eye_right_x = np.clip(combined_x - vergence, -1.0, 1.0)
-        eye_left_y = np.clip(combined_y + 0.006 * vergence, -1.0, 1.0)
-        eye_right_y = np.clip(combined_y - 0.006 * vergence, -1.0, 1.0)
+        eye_left_y = np.clip(combined_y + 0.002 * vergence, -1.0, 1.0)
+        eye_right_y = np.clip(combined_y - 0.002 * vergence, -1.0, 1.0)
 
         return eye_left_x, eye_left_y, eye_right_x, eye_right_y

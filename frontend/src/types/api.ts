@@ -110,6 +110,51 @@ export interface ParameterBindingCheckItem {
   registered: boolean;
 }
 
+export interface ParameterRangeOverride {
+  param_id: string;
+  enabled: boolean;
+  out_min: number;
+  out_max: number;
+  offset: number;
+}
+
+export interface VisualCenterConfig {
+  gaze_x: number;
+  gaze_y: number;
+  head_x: number;
+  head_y: number;
+  head_z: number;
+  link_head_to_gaze: boolean;
+}
+
+export interface ModelCalibration {
+  model_id: string;
+  visual_center: VisualCenterConfig;
+  overrides: Record<string, ParameterRangeOverride>;
+}
+
+export interface CalibrationParameterMeta {
+  param_id: string;
+  label: string;
+  group: 'mouth' | 'eyes' | 'body';
+  group_label: string;
+  base_min: number;
+  base_max: number;
+  default_min: number;
+  default_max: number;
+  default_value: number;
+  step: number;
+  enhanced_only: boolean;
+}
+
+export interface CalibrationStateResponse {
+  model_id: string;
+  model_name: string;
+  connected: boolean;
+  calibration: ModelCalibration;
+  parameters: CalibrationParameterMeta[];
+}
+
 export interface WaveformPeaks {
   sample_rate: number;
   duration: number;

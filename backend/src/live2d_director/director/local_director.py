@@ -815,11 +815,12 @@ class LocalDirector:
         )
         gestures.extend(acoustic_gestures)
 
-        # 4. 视线轨迹（结合演说/唱歌模式、间奏、静默停顿与受控随机偏转）
+        # 4. 视线轨迹（主体 85%–92% 稳稳聚焦镜头，仅在长间奏/换气/情绪转折处安排克制短促偏移）
         gaze_events.extend(
             self._build_gaze_events(
                 analysis=analysis,
                 phrases=phrases,
+                emotions=emotions,
                 rng=rng,
                 randomness=randomness,
                 next_id=_next_id,
@@ -1485,94 +1486,151 @@ class LocalDirector:
         *,
         analysis: AudioAnalysisResult,
         phrases: list[_PhraseSpan],
+        emotions: list[EmotionSpan],
         rng: random.Random,
         randomness: float,
         next_id: Any,
         jitter_time: Any,
     ) -> list[GazeEvent]:
+        """构建以镜头交流为核心的克制视线轨：主体 85%–92% 聚焦 ``CAMERA``，仅在关键转折/长间奏/换气处短暂偏移。"""
         duration = float(analysis.duration)
-        events: list[GazeEvent] = []
         if duration <= 0.0:
-            return events
+            return []
 
-        # 确定性/受控随机切分视线驻留区间
-        away_targets_speech = (GazeTarget.UP_LEFT, GazeTarget.UP_RIGHT, GazeTarget.LEFT, GazeTarget.RIGHT)
-        away_targets_singing = (GazeTarget.UP_LEFT, GazeTarget.UP_RIGHT, GazeTarget.DOWN_LYRICS)
+        cam_strength = 0.90 if analysis.mode == AudioMode.SPEECH else 0.86
 
-        cursor = 0.0
-        toggle_idx = 0
-        while cursor < duration - 0.05:
-            sec = self._section_at(analysis.sections, cursor)
-            is_instrumental = sec is not None and sec.section_type == MusicSectionType.INSTRUMENTAL
-
-            # 相机注视时长受 randomness 调制
-            base_cam_dwell = 2.6 if analysis.mode == AudioMode.SPEECH else 2.2
-            cam_dwell = (
-                base_cam_dwell * (1.0 + rng.uniform(-0.35, 0.45) * randomness)
-                if randomness > 0.0
-                else base_cam_dwell
-            )
-            cam_end = min(duration, cursor + max(0.8, cam_dwell))
-            if not is_instrumental:
-                events.append(
-                    GazeEvent(
-                        id=next_id("gaz"),
-                        start=round(cursor, 4),
-                        end=round(cam_end, 4),
-                        target=GazeTarget.CAMERA,
-                        strength=round(0.86 if analysis.mode == AudioMode.SPEECH else 0.78, 3),
-                    )
-                )
-                cursor = cam_end
-                if cursor >= duration - 0.35:
-                    break
-
-            # 自然视线游移（思考/歌词/氛围感）
-            pool = away_targets_singing if analysis.mode == AudioMode.SINGING else away_targets_speech
-            if randomness <= 0.0:
-                target = pool[toggle_idx % len(pool)]
-                dwell = 1.15 if not is_instrumental else 1.80
-            else:
-                target = rng.choice(pool)
-                base_away = 1.10 if not is_instrumental else 1.75
-                dwell = base_away * (1.0 + rng.uniform(-0.35, 0.45) * randomness)
-            toggle_idx += 1
-
-            away_start = max(cursor, jitter_time(cursor, max_shift=0.08))
-            away_end = min(duration, away_start + max(0.45, dwell))
-            if away_end > away_start + 0.15:
-                events.append(
-                    GazeEvent(
-                        id=next_id("gaz"),
-                        start=round(away_start, 4),
-                        end=round(away_end, 4),
-                        target=target,
-                        strength=round(0.70 + (rng.uniform(-0.10, 0.12) * randomness if randomness > 0 else 0.0), 3),
-                    )
-                )
-                cursor = away_end
-            else:
-                break
-
-        # 若末尾未覆盖完，回到 CAMERA 收尾
-        if events and events[-1].end < duration - 0.05:
-            events.append(
-                GazeEvent(
-                    id=next_id("gaz"),
-                    start=round(events[-1].end, 4),
-                    end=round(duration, 4),
-                    target=GazeTarget.CAMERA,
-                    strength=0.85,
-                )
-            )
-        elif not events:
-            events.append(
+        # 过短片段（< 4s）全程稳稳注视镜头，不制造无意义偏移
+        if duration < 4.0:
+            return [
                 GazeEvent(
                     id=next_id("gaz"),
                     start=0.0,
                     end=round(duration, 4),
                     target=GazeTarget.CAMERA,
-                    strength=0.85,
+                    strength=cam_strength,
+                )
+            ]
+
+        # 1. 收集高质量候选“短暂移开视线”锚点（(anchor_time, priority, preferred_pool)）
+        away_targets_speech = (GazeTarget.UP_LEFT, GazeTarget.UP_RIGHT, GazeTarget.LEFT, GazeTarget.RIGHT)
+        away_targets_singing = (GazeTarget.UP_LEFT, GazeTarget.UP_RIGHT, GazeTarget.DOWN_LYRICS)
+        default_pool = away_targets_singing if analysis.mode == AudioMode.SINGING else away_targets_speech
+
+        candidates: list[tuple[float, int, tuple[GazeTarget, ...]]] = []
+
+        # (a) 较长间奏中段（>= 2.4s）：高优先级安排一次短促氛围偏移
+        for sec in analysis.sections:
+            if sec.section_type == MusicSectionType.INSTRUMENTAL and (sec.end - sec.start) >= 2.4:
+                mid_t = sec.start + (sec.end - sec.start) * 0.42
+                candidates.append((mid_t, 3, away_targets_singing))
+
+        # (b) 明显情绪转折边界
+        for prev_e, curr_e in zip(emotions, emotions[1:], strict=False):
+            if prev_e.emotion != curr_e.emotion and 1.2 <= curr_e.start <= duration - 1.5:
+                candidates.append((curr_e.start, 2, default_pool))
+
+        # (c) 换气段与长句间停顿（>= 0.55s）
+        fps = analysis.acoustic.fps or analysis.fps or 60
+        for s, _e in self._extract_bool_islands(
+            analysis.acoustic.is_breath,
+            fps=fps,
+            min_duration=0.14,
+            merge_gap=0.25,
+        ):
+            if 1.5 <= s <= duration - 1.5:
+                candidates.append((s, 1, default_pool))
+
+        for prev_p, curr_p in zip(phrases, phrases[1:], strict=False):
+            if (curr_p.start - prev_p.end) >= 0.55 and 1.5 <= prev_p.end <= duration - 1.5:
+                candidates.append((prev_p.end + 0.08, 1, default_pool))
+
+        # 若长音频（>= 14s）没有任何自然转折/间奏候选，则按 ~11s 稀疏步长补少量温和思考锚点
+        if not candidates and duration >= 14.0:
+            t_probe = 8.5
+            while t_probe <= duration - 2.5:
+                candidates.append((t_probe, 1, default_pool))
+                t_probe += 11.5
+
+        # 2. 按优先级与时间稀疏筛选，严格保证 CAMERA 占比 >= 85%–92%
+        # 控制最大总偏移时间 <= 12.5%（即 CAMERA 稳稳占 >= 87.5%），最小两次偏移间距 >= 7.5s
+        max_away_budget = min(duration * 0.125, max(0.0, duration - 4.0))
+        min_gap_sec = 7.5 if duration >= 16.0 else max(4.2, duration * 0.52)
+
+        # 高优先级优先，再按时间排序
+        candidates.sort(key=lambda item: (-item[1], item[0]))
+        chosen_aways: list[tuple[float, float, GazeTarget, float]] = []
+        used_away_time = 0.0
+        toggle_idx = 0
+
+        for anchor_t, _prio, pool in candidates:
+            if used_away_time >= max_away_budget - 0.75:
+                break
+            if any(abs(anchor_t - cs) < min_gap_sec for cs, _ce, _tg, _st in chosen_aways):
+                continue
+
+            # 克制短促：0.80–1.55s，受 randomness 轻微调制
+            if randomness <= 0.0:
+                dwell = 1.05
+                strength = 0.55
+                target = pool[toggle_idx % len(pool)]
+                start_t = anchor_t
+            else:
+                dwell = 0.85 + rng.uniform(0.0, 0.70) * (0.45 + 0.55 * randomness)
+                strength = 0.48 + rng.uniform(0.0, 0.16) * (0.5 + 0.5 * randomness)
+                target = rng.choice(pool)
+                start_t = jitter_time(anchor_t, max_shift=0.14)
+
+            dwell = max(0.80, min(1.60, dwell, max_away_budget - used_away_time))
+            if dwell < 0.80:
+                continue
+
+            start_t = max(0.6, min(duration - dwell - 0.4, start_t))
+            end_t = start_t + dwell
+            if end_t <= start_t + 0.75:
+                continue
+            # 防止与已选偏移重叠或紧贴（中间必须留出明确 CAMERA 回望段）
+            if any(not (end_t + 1.2 <= cs or start_t >= ce + 1.2) for cs, ce, _tg, _st in chosen_aways):
+                continue
+
+            chosen_aways.append((start_t, end_t, target, max(0.45, min(0.65, strength))))
+            used_away_time += end_t - start_t
+            toggle_idx += 1
+
+        chosen_aways.sort(key=lambda x: x[0])
+
+        # 3. 拼装无缝时间轴：每次短暂偏移前后均明确切回 CAMERA
+        events: list[GazeEvent] = []
+        cursor = 0.0
+        for away_start, away_end, target, strength in chosen_aways:
+            if away_start > cursor + 0.05:
+                events.append(
+                    GazeEvent(
+                        id=next_id("gaz"),
+                        start=round(cursor, 4),
+                        end=round(away_start, 4),
+                        target=GazeTarget.CAMERA,
+                        strength=cam_strength,
+                    )
+                )
+            events.append(
+                GazeEvent(
+                    id=next_id("gaz"),
+                    start=round(away_start, 4),
+                    end=round(away_end, 4),
+                    target=target,
+                    strength=round(strength, 3),
+                )
+            )
+            cursor = away_end
+
+        if cursor < duration - 0.02 or not events:
+            events.append(
+                GazeEvent(
+                    id=next_id("gaz"),
+                    start=round(cursor, 4),
+                    end=round(duration, 4),
+                    target=GazeTarget.CAMERA,
+                    strength=cam_strength,
                 )
             )
         return events

@@ -30,6 +30,7 @@ from live2d_director.schemas import (
     BeatGrid,
     EmotionLabel,
     EmotionSpan,
+    GazeTarget,
     GestureIntent,
     InlineTag,
     MotionFrame,
@@ -905,6 +906,88 @@ def test_build_director_messages_supports_seven_presets_and_high_priority_instru
     assert instruction in sys_note
     assert "高优先级导演附加要求" in user_note
     assert instruction in user_note
+
+
+def test_local_and_llm_director_camera_focused_gaze_discipline() -> None:
+    """验证 #82：LocalDirector 85%–92%+ 稳稳聚焦 CAMERA、克制短促偏移，且 LLM Prompt 显式约束镜头交流。"""
+    fps = 60
+    duration = 60.0
+    n = int(duration * fps)
+    is_speech = [True] * n
+    is_breath = [False] * n
+    rms_norm = [0.5] * n
+
+    # 间奏 28s - 34s 无声，穿插若干换气点
+    for i in range(int(28.0 * fps), int(34.0 * fps)):
+        is_speech[i] = False
+        rms_norm[i] = 0.25
+    for bt in (10.0, 22.0, 42.0, 52.0):
+        for i in range(int(bt * fps), int((bt + 0.25) * fps)):
+            is_breath[i] = True
+
+    long_song = AudioAnalysisResult(
+        audio_sha256="c" * 64,
+        mode=AudioMode.SINGING,
+        duration=duration,
+        fps=fps,
+        acoustic=AcousticFrames(
+            fps=fps,
+            rms=[0.3] * n,
+            rms_norm=rms_norm,
+            is_speech=is_speech,
+            is_breath=is_breath,
+            f0_hz=[260.0] * n,
+            f0_norm=[0.5] * n,
+            vibrato=[0.1] * n,
+            vowel_open=[0.4] * n,
+            vowel_spread=[0.3] * n,
+            vowel_round=[0.2] * n,
+        ),
+        sections=[
+            MusicSection(section_type=MusicSectionType.VERSE, start=0.0, end=14.0, energy_mean=0.42),
+            MusicSection(section_type=MusicSectionType.CHORUS, start=14.0, end=28.0, energy_mean=0.82),
+            MusicSection(section_type=MusicSectionType.INSTRUMENTAL, start=28.0, end=34.0, energy_mean=0.45),
+            MusicSection(section_type=MusicSectionType.VERSE, start=34.0, end=46.0, energy_mean=0.44),
+            MusicSection(section_type=MusicSectionType.CHORUS, start=46.0, end=60.0, energy_mean=0.84),
+        ],
+    )
+
+    director = LocalDirector()
+    for seed in (7, 42, 2026):
+        script = director.direct(
+            long_song,
+            style_override=StyleControls(preset="natural_cover_singing", seed=seed, randomness=0.6),
+        )
+        assert script.gaze
+        cam_time = sum(g.end - g.start for g in script.gaze if g.target == GazeTarget.CAMERA)
+        away_events = [g for g in script.gaze if g.target != GazeTarget.CAMERA]
+        cam_ratio = cam_time / duration
+
+        # 主体 85%–92%+ 稳稳注视镜头
+        assert cam_ratio >= 0.85
+        assert away_events  # 长歌曲间奏/转折仍保留少量克制氛围偏移
+
+        for ev in away_events:
+            span_dur = ev.end - ev.start
+            assert 0.78 <= span_dur <= 1.62
+            assert 0.45 <= ev.strength <= 0.65
+
+        # 绝不连续两次偏移视线（每次偏移后必须明确切回 CAMERA）
+        for prev_g, curr_g in zip(script.gaze, script.gaze[1:], strict=False):
+            assert not (prev_g.target != GazeTarget.CAMERA and curr_g.target != GazeTarget.CAMERA)
+
+    # 演说模式同样稳稳保持 >= 85% 镜头注视
+    speech_script = director.direct(_make_speech_analysis())
+    speech_cam_time = sum(g.end - g.start for g in speech_script.gaze if g.target == GazeTarget.CAMERA)
+    assert speech_cam_time / speech_script.duration >= 0.85
+
+    # LLM Prompt 明确注入镜头交流原则
+    msgs = build_director_messages(long_song)
+    sys_prompt = msgs[0]["content"]
+    assert "眼神交流原则" in sys_prompt
+    assert "85%–92%" in sys_prompt
+    assert "camera" in sys_prompt
+
 
 
 

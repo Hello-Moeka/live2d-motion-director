@@ -15,6 +15,7 @@ from live2d_director.schemas import (
     AudioAnalysisResult,
     AudioMode,
     JobProgress,
+    ModelCalibration,
     MotionTrack,
     PerformanceScript,
     ProjectMeta,
@@ -72,6 +73,10 @@ class ProjectStore:
     @property
     def runtime_config_path(self) -> Path:
         return self.settings.data_dir / "runtime_config.json"
+
+    @property
+    def vts_calibration_path(self) -> Path:
+        return self.settings.data_dir / "vts_calibration.json"
 
     def project_dir(self, project_id: str) -> Path:
         # 防止恶意路径穿越
@@ -282,3 +287,59 @@ class ProjectStore:
             self.runtime_config_path,
             json.dumps(payload, ensure_ascii=False, indent=2),
         )
+
+    def load_all_calibrations(self) -> dict[str, ModelCalibration]:
+        """读取 `data/vts_calibration.json` 中按 `model_id` 保存的全部模型校准档案。"""
+        if not self.vts_calibration_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.vts_calibration_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        result: dict[str, ModelCalibration] = {}
+        for key, val in raw.items():
+            try:
+                cal = ModelCalibration.model_validate(val)
+                result[str(key)] = cal.model_copy(update={"model_id": str(key)})
+            except Exception:
+                continue
+        return result
+
+    def get_calibration(self, model_id: str | None = None) -> ModelCalibration:
+        """按 `model_id` 读取校准档案，缺失时回退至 `default` 或全新默认配置。"""
+        target_id = (model_id or "").strip() or "default"
+        all_cals = self.load_all_calibrations()
+        if target_id in all_cals:
+            return all_cals[target_id]
+        if target_id != "default" and "default" in all_cals:
+            return all_cals["default"].model_copy(update={"model_id": target_id})
+        return ModelCalibration(model_id=target_id)
+
+    def save_calibration(self, calibration: ModelCalibration) -> ModelCalibration:
+        """持久化指定模型的参数范围校准与视觉中心配置。"""
+        target_id = (calibration.model_id or "").strip() or "default"
+        normalized = ModelCalibration.model_validate(
+            {**calibration.model_dump(mode="python"), "model_id": target_id}
+        )
+        all_cals = self.load_all_calibrations()
+        all_cals[target_id] = normalized
+        serialized = {k: v.model_dump(mode="json") for k, v in all_cals.items()}
+        _atomic_write_text(
+            self.vts_calibration_path,
+            json.dumps(serialized, ensure_ascii=False, indent=2),
+        )
+        return normalized
+
+    def reset_calibration(self, model_id: str | None = None) -> ModelCalibration:
+        """清除指定模型的自定义校准并恢复默认。"""
+        target_id = (model_id or "").strip() or "default"
+        all_cals = self.load_all_calibrations()
+        all_cals.pop(target_id, None)
+        serialized = {k: v.model_dump(mode="json") for k, v in all_cals.items()}
+        _atomic_write_text(
+            self.vts_calibration_path,
+            json.dumps(serialized, ensure_ascii=False, indent=2),
+        )
+        return ModelCalibration(model_id=target_id)

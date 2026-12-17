@@ -31,7 +31,7 @@
 ### 1. 去人机感仿生动力学引擎
 - **音素 + 共振峰双通道融合口型**：结合 `PhonemeSegment` 协同发音前瞻与声学包络/共振峰特征，遇双唇音 `BILABIAL`（`b / p / m`）执行二阶滤波后强闭口门控，同步输出标准口型与 VBridger 7 路精细嘴型通道。
 - **二阶弹簧阻尼九轴运动链**：基于 $y + k_1\dot{y} + k_2\ddot{y} = x + k_3\dot{x}$ 临界步长子步迭代求解（60fps 永不发散），独立解耦头部三轴、躯干三轴、空间位移与呼吸，内置 **80–130ms 头身相位滞后** 与跨轴反向平衡，消除僵硬“纸片平移”。
-- **生理眨眼与 VOR 眼动反射**：对数正态非均匀眨眼间隔、快闭（~75ms）慢睁（~160ms）非对称曲线、左右眼异步、自然连眨、转头协同眨眼、笑眼上限联动、唱歌深情闭眼，以及头部转向反向 VOR 前庭眼动补偿与凝视微扫视；全预设内置自然睁眼上限（`eye_open_ceiling` `0.75 ~ 0.84`、硬顶 `≤0.90`）并与 VTS `EyeOpen` 生理映射协同杜绝瞪眼。
+- **强镜头聚焦眼动、三段式停顿眨眼与眼睑-视线联动**：导演层与眼动层协同保障 85%–92% 时间稳稳聚焦镜头、收敛微扫视杜绝眼神乱飘；采用「余弦平滑闭合 `62–76ms` + 谷底完全闭合停顿 `26–42ms`（防止单帧尖刺被 VTS 平滑吞成半眨抽搐）+ 柔和弹开 `130–165ms`」三段式双目同步眨眼（异步 `0–4ms`），配合对数正态间隔、笑眼上限联动、VOR 反向补偿与 **眼睑-视线垂直联动**（下视自然微垂上眼睑）；全预设内置自然睁眼上限（`eye_open_ceiling` `0.75 ~ 0.84`、硬顶 `≤0.90`）并与 VTS `EyeOpen` 生理映射协同杜绝瞪眼。
 - **双场景表演策略与 7 套风格预设（5 唱歌 + 2 演说）**：唱歌模式内置 **乐句级 5 模态动作语汇状态机**（在轻盈微摇、倾诉歪头前倾、节拍点拍、`1.0–2.5s` 动静留白、温柔侧颜间平滑交叉淡入淡出，拒绝全程单一钟摆），提供 5 套差异化唱歌版本（`natural_cover_singing` 日常翻唱真人面捕版、`idol_fresh_singing` 元气偶像灵动自然版、`energetic_singing` 元气偶像舞台活力版、`ballad_singing` 抒情慢歌柔缓沉浸版、`cool_stage_singing` 酷飒御姐慵懒律动版）与 2 套演说版本（`natural_speech`、`passionate_speech`）。
 
 ### 2. 真人面捕随机性与不确定性机理
@@ -54,9 +54,9 @@
 - **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，离线即可生成完整 `PerformanceScript`。
 - **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 及第三方中转站，默认优先采用 `stream=True` 流式保活聚合（有效规避长音频/中转站 30–60s 断连，默认超时 `120s`，最高支持 `600s`），自动向 LLM 注入对齐台本、7 套预设清单、紧凑输出预算与当前模型真实表情/热键白名单；支持为工程配置 **附加导演提示词 (`director_instruction`)** 与快捷人设芯片高优先级引导风格，内置弹窗一键「测试连通性」测速，异常时输出明确诊断并自动回退本地基线。
 
-### 5. 双模式 VTS 驱动与本地 Web 可视化工作台
-- **双模式自适应驱动**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；针对 VTS `EyeOpenLeft/Right` 实行生理上限安全映射（避免 `max=1.5~1.9` 触发瞪眼），并内置 0.15s 保活心跳（防止 VTS 1 秒无注入交还控制权）与 0.45s 平滑归位。
-- **暗色后期多轨工作台**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（支持光标锚点滚轮缩放、`Shift + 滚轮` 横向平移、Scrubbing 实时姿态预览）、全局 `Space` 空格键播放/暂停、顶栏实时音量调节与一键静音、7 套预设分组切换、VTS 参数绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
+### 5. 双模式 VTS 驱动、实时模型校准与本地 Web 可视化工作台
+- **双模式自适应驱动与实时模型校准**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；支持按 `model_id` 持久化 `ModelCalibration`（`data/vts_calibration.json`）实时热更新任意参数 `Min/Max` 范围覆写与视觉中心 XY + 头部联动微偏，未覆写时对 VTS `EyeOpenLeft/Right` 保持生理上限防瞪眼，并内置 0.15s 保活心跳与 0.45s 平滑归位。
+- **暗色后期多轨工作台**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（仅顶部时间标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移，下方多轨恢复自然上下滚动；支持 Scrubbing 实时姿态预览）、全局 `Space` 空格键播放/暂停、顶栏实时音量调节与一键静音、右侧双 Tab（**7 套预设分组切换** + **「模型适配 / 视觉中心」2D 十字准星与 16 项参数边界实时预览面板**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
 
 ---
 
@@ -140,7 +140,7 @@ npm install
 1. 浏览器访问 **`http://127.0.0.1:5173`**，确认左栏本地加速徽标（`GPU ASR 就绪` / `Demucs 就绪`），点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
 2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」）；**无需手写台本**（可选展开折叠台本区补充精确歌词或插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等标签）。
 3. 点击 **一键分析音频**，本地 GPU 自动完成人声分离、60fps 声学/节拍提取与 ASR 自动听写对齐（可一键将识别文本导入台本区）；可按需填写 **附加导演提示词** 或点选快捷人设芯片，再点击 **本地导演编排** 或 **LLM 智能导演编排**。
-4. 在中央 6 轨时间轴上使用鼠标滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移）、按 `Space` 随时播放/暂停、在顶栏调节实时音量，在右栏对比 **5 套唱歌预设 / 2 套演说预设**、调节 **真人随机感** 滑块或点击 **换一条演绎（随机种子）** 挑选最满意的 Take。
+4. 在中央 6 轨时间轴顶部标尺栏使用滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移）、按 `Space` 随时播放/暂停、在顶栏调节实时音量；在右栏切换 **5 套唱歌预设 / 2 套演说预设**、调节 **真人随机感** 与 **换一条演绎（随机种子）**，或切到 **「模型适配 / 视觉中心」** Tab 拖动 2D 十字准星与参数 Min/Max 实时目测适配当前模型。
 5. 开启顶栏 **3 秒预备拍倒计时**，配合 OBS 按下录屏并启动同步播放；如需校准音画偏移，参考 [VTube Studio 双模式配置与 OBS 录制指南](docs/VTS_SETUP.md)。
 
 ---
@@ -178,7 +178,7 @@ npm install
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
 - **系统与配置**：`GET /api/health`（返回 7 项 `engines` 接线状态与 `capabilities`: `asr_available` / `cuda_available` / `demucs_available` / `sounddevice_available`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/presets`
-- **VTS 控制与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`
+- **VTS 控制、模型校准与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`、`GET / PUT /api/vts/calibration`、`POST /api/vts/calibration/{preview,reset}`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek,volume}`、`PATCH /api/playback/settings`、`WS /ws/events`
 
@@ -211,7 +211,7 @@ Live2D仿真驱动/
     ├── package.json                    # React 18 + Vite 6 + TypeScript + Tailwind CSS 配置
     ├── vite.config.ts                  # /api 与 /ws 开发代理配置
     └── src/
-        ├── components/                 # TopBar、LeftSidebar、TimelineEditor、RightInspector、VTSDrawer、LLMSettingsModal
+        ├── components/                 # TopBar、LeftSidebar、TimelineEditor、RightInspector、ModelCalibrationPanel、VTSDrawer、LLMSettingsModal
         ├── services/                   # REST / WebSocket 客户端封装
         └── types/                      # 前后端对齐 TypeScript 类型定义
 ```

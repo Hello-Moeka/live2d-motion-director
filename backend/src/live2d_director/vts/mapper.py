@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -10,7 +11,9 @@ from live2d_director.schemas.motion import MotionFrame
 from live2d_director.schemas.vts import (
     ENHANCED_CUSTOM_PARAMETERS,
     CustomParameterSpec,
+    ModelCalibration,
     ParameterBindingCheckItem,
+    ParameterRangeOverride,
     VTSDriverMode,
     VTSModelCapabilities,
     VTSParameterInfo,
@@ -68,9 +71,24 @@ BIPOLAR_ENHANCED_PARAMS: frozenset[str] = frozenset(
 EYE_OPEN_PARAMS: frozenset[str] = frozenset({"EyeOpenLeft", "EyeOpenRight"})
 EYE_OPEN_SAFE_MAX: float = 1.05
 
+# 视觉中心联动头部微转系数（度 / 单位视线偏移）
+VISUAL_CENTER_HEAD_X_DEG_PER_GAZE: float = 9.0
+VISUAL_CENTER_HEAD_Y_DEG_PER_GAZE: float = 6.0
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else (high if value > high else value)
+
+
+def _soft_clamp_unit(value: float, knee: float = 0.85) -> float:
+    """在 [-knee, knee] 内保持精确线性，接近 ±1.0 时平滑饱和且绝不越界。"""
+    abs_val = abs(value)
+    if abs_val <= knee:
+        return value
+    headroom = 1.0 - knee
+    excess = (abs_val - knee) / headroom
+    clamped = knee + headroom * math.tanh(excess)
+    return clamped if value >= 0.0 else -clamped
 
 
 def _map_bipolar(norm_value: float, bounds: ParameterBounds) -> float:
@@ -103,6 +121,37 @@ def _map_eye_open(norm_value: float, bounds: ParameterBounds) -> float:
     return _clamp(mapped, bounds.min, safe_max)
 
 
+def _map_bipolar_with_override(
+    norm_value: float,
+    bounds: ParameterBounds,
+    override: ParameterRangeOverride,
+) -> float:
+    """应用用户双极性范围覆写与偏移，并最终安全钳位至 VTS 硬件范围。"""
+    out_min = float(override.out_min)
+    out_max = float(override.out_max)
+    center = (
+        bounds.default
+        if out_min <= bounds.default <= out_max
+        else 0.5 * (out_min + out_max)
+    )
+    eff_bounds = ParameterBounds(min=out_min, max=out_max, default=center)
+    mapped = _map_bipolar(norm_value, eff_bounds) + float(override.offset)
+    return _clamp(mapped, bounds.min, bounds.max)
+
+
+def _map_unipolar_with_override(
+    norm_value: float,
+    bounds: ParameterBounds,
+    override: ParameterRangeOverride,
+) -> float:
+    """应用用户单极性范围覆写与偏移，并最终安全钳位至 VTS 硬件范围。"""
+    u = _clamp(float(norm_value), 0.0, 1.0)
+    out_min = float(override.out_min)
+    out_max = float(override.out_max)
+    mapped = out_min + u * (out_max - out_min) + float(override.offset)
+    return _clamp(mapped, bounds.min, bounds.max)
+
+
 class DualModeParameterMapper:
     """VTS 双模式（`standard` / `enhanced`）归一化动作帧参数映射器。"""
 
@@ -112,6 +161,7 @@ class DualModeParameterMapper:
         mode: VTSDriverMode = VTSDriverMode.STANDARD,
         capabilities: VTSModelCapabilities | None = None,
         custom_specs: Sequence[CustomParameterSpec] = ENHANCED_CUSTOM_PARAMETERS,
+        calibration: ModelCalibration | None = None,
     ) -> None:
         self.mode = mode
         self._custom_specs: tuple[CustomParameterSpec, ...] = tuple(custom_specs)
@@ -122,6 +172,9 @@ class DualModeParameterMapper:
         self._registered_custom_params: set[str] = set()
         self._available_default_params: set[str] | None = None
         self._capabilities: VTSModelCapabilities | None = None
+        self._calibration: ModelCalibration = (
+            calibration.model_copy(deep=True) if calibration is not None else ModelCalibration()
+        )
 
         if capabilities is not None:
             self.update_capabilities(capabilities)
@@ -129,6 +182,16 @@ class DualModeParameterMapper:
     @property
     def capabilities(self) -> VTSModelCapabilities | None:
         return self._capabilities
+
+    @property
+    def calibration(self) -> ModelCalibration:
+        return self._calibration
+
+    def set_calibration(self, calibration: ModelCalibration | None) -> None:
+        """实时热更新模型参数范围覆写与视觉中心偏移配置（零延迟立即生效）。"""
+        self._calibration = (
+            calibration.model_copy(deep=True) if calibration is not None else ModelCalibration()
+        )
 
     @property
     def custom_specs(self) -> tuple[CustomParameterSpec, ...]:
@@ -251,6 +314,27 @@ class DualModeParameterMapper:
         """返回当前驱动模式对应的中性归位参数值列表。"""
         return self.map_frame(MotionFrame.neutral(), mode=mode)
 
+    def _active_override(self, param_name: str) -> ParameterRangeOverride | None:
+        override = self._calibration.overrides.get(param_name)
+        if override is not None and override.enabled:
+            return override
+        return None
+
+    def _visual_center_head_offsets(self) -> tuple[float, float, float]:
+        vc = self._calibration.visual_center
+        dx = float(vc.head_x)
+        dy = float(vc.head_y)
+        dz = float(vc.head_z)
+        if vc.link_head_to_gaze:
+            dx += float(vc.gaze_x) * VISUAL_CENTER_HEAD_X_DEG_PER_GAZE
+            dy += float(vc.gaze_y) * VISUAL_CENTER_HEAD_Y_DEG_PER_GAZE
+        return dx, dy, dz
+
+    def _apply_gaze_center(self, eye_val: float, gaze_offset: float) -> float:
+        if gaze_offset == 0.0:
+            return _clamp(float(eye_val), -1.0, 1.0)
+        return _soft_clamp_unit(float(eye_val) + float(gaze_offset))
+
     def _emit_bipolar(
         self,
         out: list[VTSParameterValue],
@@ -258,11 +342,19 @@ class DualModeParameterMapper:
         norm_value: float,
         *,
         check_default_availability: bool = True,
+        post_offset: float = 0.0,
     ) -> None:
         if check_default_availability and not self._is_default_param_available(param_name):
             return
         bounds = self._bounds[param_name]
-        out.append(VTSParameterValue(id=param_name, value=_map_bipolar(norm_value, bounds)))
+        override = self._active_override(param_name)
+        if override is not None:
+            mapped = _map_bipolar_with_override(norm_value, bounds, override)
+        else:
+            mapped = _map_bipolar(norm_value, bounds)
+        if post_offset != 0.0:
+            mapped = _clamp(mapped + post_offset, bounds.min, bounds.max)
+        out.append(VTSParameterValue(id=param_name, value=mapped))
 
     def _emit_unipolar(
         self,
@@ -275,7 +367,12 @@ class DualModeParameterMapper:
         if check_default_availability and not self._is_default_param_available(param_name):
             return
         bounds = self._bounds[param_name]
-        out.append(VTSParameterValue(id=param_name, value=_map_unipolar(norm_value, bounds)))
+        override = self._active_override(param_name)
+        if override is not None:
+            mapped = _map_unipolar_with_override(norm_value, bounds, override)
+        else:
+            mapped = _map_unipolar(norm_value, bounds)
+        out.append(VTSParameterValue(id=param_name, value=mapped))
 
     def _emit_eye_open(
         self,
@@ -288,7 +385,13 @@ class DualModeParameterMapper:
         if check_default_availability and not self._is_default_param_available(param_name):
             return
         bounds = self._bounds[param_name]
-        out.append(VTSParameterValue(id=param_name, value=_map_eye_open(norm_value, bounds)))
+        override = self._active_override(param_name)
+        if override is not None:
+            # 用户显式配置了眼睑校准覆写时，尊重自调区间并最终钳位至硬件范围
+            mapped = _map_unipolar_with_override(norm_value, bounds, override)
+        else:
+            mapped = _map_eye_open(norm_value, bounds)
+        out.append(VTSParameterValue(id=param_name, value=mapped))
 
     def _map_standard(self, frame: MotionFrame) -> list[VTSParameterValue]:
         """标准兼容模式：将身体三轴与呼吸柔化耦合进 FacePosition / FaceAngle，并将 VBridger 口型降级融合。"""
@@ -320,10 +423,13 @@ class DualModeParameterMapper:
         eff_brow_r = _clamp(frame.brow_right_y + 0.08 * frame.brow_form, 0.0, 1.0)
         eff_brows = _clamp(frame.brows + 0.08 * frame.brow_form, 0.0, 1.0)
 
+        vc = self._calibration.visual_center
+        head_off_x, head_off_y, head_off_z = self._visual_center_head_offsets()
+
         values: list[VTSParameterValue] = []
-        self._emit_bipolar(values, "FaceAngleX", eff_head_x)
-        self._emit_bipolar(values, "FaceAngleY", eff_head_y)
-        self._emit_bipolar(values, "FaceAngleZ", eff_head_z)
+        self._emit_bipolar(values, "FaceAngleX", eff_head_x, post_offset=head_off_x)
+        self._emit_bipolar(values, "FaceAngleY", eff_head_y, post_offset=head_off_y)
+        self._emit_bipolar(values, "FaceAngleZ", eff_head_z, post_offset=head_off_z)
         self._emit_bipolar(values, "FacePositionX", eff_pos_x)
         self._emit_bipolar(values, "FacePositionY", eff_pos_y)
         self._emit_bipolar(values, "FacePositionZ", eff_pos_z)
@@ -333,10 +439,10 @@ class DualModeParameterMapper:
         self._emit_eye_open(values, "EyeOpenLeft", frame.eye_open_left)
         self._emit_eye_open(values, "EyeOpenRight", frame.eye_open_right)
 
-        self._emit_bipolar(values, "EyeLeftX", frame.eye_left_x)
-        self._emit_bipolar(values, "EyeLeftY", frame.eye_left_y)
-        self._emit_bipolar(values, "EyeRightX", frame.eye_right_x)
-        self._emit_bipolar(values, "EyeRightY", frame.eye_right_y)
+        self._emit_bipolar(values, "EyeLeftX", self._apply_gaze_center(frame.eye_left_x, vc.gaze_x))
+        self._emit_bipolar(values, "EyeLeftY", self._apply_gaze_center(frame.eye_left_y, vc.gaze_y))
+        self._emit_bipolar(values, "EyeRightX", self._apply_gaze_center(frame.eye_right_x, vc.gaze_x))
+        self._emit_bipolar(values, "EyeRightY", self._apply_gaze_center(frame.eye_right_y, vc.gaze_y))
 
         self._emit_unipolar(values, "Brows", eff_brows)
         self._emit_unipolar(values, "BrowLeftY", eff_brow_l)
@@ -349,12 +455,15 @@ class DualModeParameterMapper:
 
     def _map_enhanced(self, frame: MotionFrame) -> list[VTSParameterValue]:
         """增强模式：完全解耦头部/身体/位移九轴并输出全部 VBridger 自定义扩展通道。"""
+        vc = self._calibration.visual_center
+        head_off_x, head_off_y, head_off_z = self._visual_center_head_offsets()
+
         values: list[VTSParameterValue] = []
 
         # 标准输入通道（无头身耦合，头部三轴与空间位移保持纯粹独立）
-        self._emit_bipolar(values, "FaceAngleX", frame.head_x)
-        self._emit_bipolar(values, "FaceAngleY", frame.head_y)
-        self._emit_bipolar(values, "FaceAngleZ", frame.head_z)
+        self._emit_bipolar(values, "FaceAngleX", frame.head_x, post_offset=head_off_x)
+        self._emit_bipolar(values, "FaceAngleY", frame.head_y, post_offset=head_off_y)
+        self._emit_bipolar(values, "FaceAngleZ", frame.head_z, post_offset=head_off_z)
         self._emit_bipolar(values, "FacePositionX", frame.pos_x)
         self._emit_bipolar(values, "FacePositionY", frame.pos_y)
         self._emit_bipolar(values, "FacePositionZ", frame.pos_z)
@@ -364,10 +473,10 @@ class DualModeParameterMapper:
         self._emit_eye_open(values, "EyeOpenLeft", frame.eye_open_left)
         self._emit_eye_open(values, "EyeOpenRight", frame.eye_open_right)
 
-        self._emit_bipolar(values, "EyeLeftX", frame.eye_left_x)
-        self._emit_bipolar(values, "EyeLeftY", frame.eye_left_y)
-        self._emit_bipolar(values, "EyeRightX", frame.eye_right_x)
-        self._emit_bipolar(values, "EyeRightY", frame.eye_right_y)
+        self._emit_bipolar(values, "EyeLeftX", self._apply_gaze_center(frame.eye_left_x, vc.gaze_x))
+        self._emit_bipolar(values, "EyeLeftY", self._apply_gaze_center(frame.eye_left_y, vc.gaze_y))
+        self._emit_bipolar(values, "EyeRightX", self._apply_gaze_center(frame.eye_right_x, vc.gaze_x))
+        self._emit_bipolar(values, "EyeRightY", self._apply_gaze_center(frame.eye_right_y, vc.gaze_y))
 
         self._emit_unipolar(values, "Brows", frame.brows)
         self._emit_unipolar(values, "BrowLeftY", frame.brow_left_y)

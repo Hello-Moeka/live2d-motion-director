@@ -7,6 +7,9 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 
 from live2d_director.api.models import (
+    CalibrationPreviewRequest,
+    CalibrationPreviewResponse,
+    CalibrationStateResponse,
     VTSConnectRequest,
     VTSExpressionTriggerRequest,
     VTSHotkeyTriggerRequest,
@@ -16,6 +19,7 @@ from live2d_director.api.models import (
 )
 from live2d_director.api.runtime import DirectorRuntime
 from live2d_director.schemas import (
+    ModelCalibration,
     ParameterBindingCheckItem,
     VTSConnectionStatus,
     VTSModelCapabilities,
@@ -103,3 +107,39 @@ async def trigger_hotkey(body: VTSHotkeyTriggerRequest, request: Request) -> dic
         "hotkey_id": body.hotkey_id,
         "sent_to_vts": sent,
     }
+
+
+@router.get("/calibration", response_model=CalibrationStateResponse)
+async def get_vts_calibration(request: Request) -> CalibrationStateResponse:
+    return _runtime(request).get_vts_calibration()
+
+
+@router.put("/calibration", response_model=CalibrationStateResponse)
+async def update_vts_calibration(
+    body: ModelCalibration,
+    request: Request,
+    apply_neutral_preview: bool = Query(
+        default=True,
+        description="是否在保存后立即推送一帧中性/当前姿态预览（当紧随边界预览调用时可置 False 避免覆盖边界姿态）",
+    ),
+) -> CalibrationStateResponse:
+    return await _runtime(request).update_vts_calibration(
+        body,
+        apply_neutral_preview=apply_neutral_preview,
+    )
+
+
+@router.post("/calibration/preview", response_model=CalibrationPreviewResponse)
+async def preview_vts_calibration_param(
+    body: CalibrationPreviewRequest, request: Request
+) -> CalibrationPreviewResponse:
+    return await _runtime(request).preview_vts_calibration_param(
+        param_id=body.param_id,
+        value=body.value,
+        extra_values=body.extra_values,
+    )
+
+
+@router.post("/calibration/reset", response_model=CalibrationStateResponse)
+async def reset_vts_calibration(request: Request) -> CalibrationStateResponse:
+    return await _runtime(request).reset_vts_calibration()

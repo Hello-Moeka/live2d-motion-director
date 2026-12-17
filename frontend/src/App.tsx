@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CURVE_CHANNEL_META } from './constants/labels';
 import { LeftSidebar } from './components/LeftSidebar';
 import { LLMSettingsModal } from './components/LLMSettingsModal';
+import type { CalibrationBoundaryPreview } from './components/ModelCalibrationPanel';
 import { RightInspector } from './components/RightInspector';
 import { TimelineEditor } from './components/TimelineEditor';
 import { TopBar } from './components/TopBar';
@@ -9,7 +10,9 @@ import { VTSDrawer } from './components/VTSDrawer';
 import { EventSocket, api } from './services/api';
 import type {
   AudioMode,
+  CalibrationStateResponse,
   JobProgress,
+  ModelCalibration,
   ParameterBindingCheckItem,
   PerformanceScript,
   PlaybackState,
@@ -101,6 +104,7 @@ export const App: React.FC = () => {
   const [vtsStatus, setVtsStatus] = useState<VTSConnectionStatus>(DEFAULT_VTS_STATUS);
   const [vtsCapabilities, setVtsCapabilities] = useState<VTSModelCapabilities | null>(null);
   const [checklist, setChecklist] = useState<ParameterBindingCheckItem[]>([]);
+  const [calibrationState, setCalibrationState] = useState<CalibrationStateResponse | null>(null);
   const [playback, setPlayback] = useState<PlaybackState>(DEFAULT_PLAYBACK);
 
   const [activeJob, setActiveJob] = useState<JobProgress | null>(null);
@@ -121,6 +125,8 @@ export const App: React.FC = () => {
   const scriptDebounceRef = useRef<number | null>(null);
   const instructionDebounceRef = useRef<number | null>(null);
   const volumeDebounceRef = useRef<number | null>(null);
+  const calibrationDebounceRef = useRef<number | null>(null);
+  const previewDebounceRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProjectId;
 
@@ -178,22 +184,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     void (async () => {
       try {
-        const [health, cfg, presetList, vtsSt, caps, checkList, pb, projList] = await Promise.all([
-          api.getHealth(),
-          api.getConfig(),
-          api.getPresets(),
-          api.getVtsStatus(),
-          api.getVtsCapabilities(false),
-          api.getBindingChecklist(),
-          api.getPlaybackStatus(),
-          api.listProjects(),
-        ]);
+        const [health, cfg, presetList, vtsSt, caps, checkList, calState, pb, projList] =
+          await Promise.all([
+            api.getHealth(),
+            api.getConfig(),
+            api.getPresets(),
+            api.getVtsStatus(),
+            api.getVtsCapabilities(false),
+            api.getBindingChecklist(),
+            api.getVtsCalibration(),
+            api.getPlaybackStatus(),
+            api.listProjects(),
+          ]);
         setSystemCapabilities(health.capabilities);
         setConfig(cfg);
         setPresets(presetList);
         setVtsStatus(vtsSt);
         setVtsCapabilities(caps);
         setChecklist(checkList);
+        setCalibrationState(calState);
         setPlayback(pb);
         setProjects(projList);
         if (projList.length > 0) {
@@ -617,12 +626,14 @@ export const App: React.FC = () => {
   const handleConnectVts = async (wsUrl: string) => {
     const st = await api.connectVts(wsUrl);
     setVtsStatus(st);
-    const [caps, cl] = await Promise.all([
+    const [caps, cl, cal] = await Promise.all([
       api.getVtsCapabilities(false),
       api.getBindingChecklist(),
+      api.getVtsCalibration(),
     ]);
     setVtsCapabilities(caps);
     setChecklist(cl);
+    setCalibrationState(cal);
     if (st.connected) {
       showToast(`已连接 VTS（${st.model_info?.model_name || wsUrl}）`, 'ok');
     } else if (st.last_error) {
@@ -633,17 +644,73 @@ export const App: React.FC = () => {
   const handleDisconnectVts = async () => {
     const st = await api.disconnectVts();
     setVtsStatus(st);
+    const cal = await api.getVtsCalibration().catch(() => null);
+    if (cal) setCalibrationState(cal);
     showToast('已断开 VTS 连接', 'info');
   };
 
   const handleRefreshCapabilities = async () => {
-    const [caps, cl] = await Promise.all([
+    const [caps, cl, cal] = await Promise.all([
       api.getVtsCapabilities(true),
       api.getBindingChecklist(),
+      api.getVtsCalibration(),
     ]);
     setVtsCapabilities(caps);
     setChecklist(cl);
+    setCalibrationState(cal);
     showToast('已刷新模型参数与表情列表', 'ok');
+  };
+
+  const handleUpdateCalibration = useCallback(
+    (nextCal: ModelCalibration, boundaryPreview?: CalibrationBoundaryPreview) => {
+      setCalibrationState((prev) => (prev ? { ...prev, calibration: nextCal } : prev));
+      if (calibrationDebounceRef.current !== null) {
+        window.clearTimeout(calibrationDebounceRef.current);
+      }
+      if (previewDebounceRef.current !== null) {
+        window.clearTimeout(previewDebounceRef.current);
+        previewDebounceRef.current = null;
+      }
+      calibrationDebounceRef.current = window.setTimeout(() => {
+        void (async () => {
+          try {
+            // 带边界预览时抑制中性帧覆盖，先保存校准再串联单帧原子注入边界姿态（零回弹竞态）
+            const updated = await api.updateVtsCalibration(nextCal, !boundaryPreview);
+            setCalibrationState(updated);
+            if (boundaryPreview) {
+              await api.previewVtsCalibrationParam(
+                boundaryPreview.paramId,
+                boundaryPreview.value,
+                boundaryPreview.extraValues,
+              );
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '保存模型校准失败', 'error');
+          }
+        })();
+      }, 35);
+    },
+    [showToast],
+  );
+
+  const handlePreviewCalibrationParam = useCallback(
+    (paramId: string, value: number, extraValues?: Record<string, number>) => {
+      if (previewDebounceRef.current !== null) {
+        window.clearTimeout(previewDebounceRef.current);
+      }
+      previewDebounceRef.current = window.setTimeout(() => {
+        void api.previewVtsCalibrationParam(paramId, value, extraValues).catch(() => {
+          // 未连接或预览异常时静默忽略
+        });
+      }, 25);
+    },
+    [],
+  );
+
+  const handleResetCalibration = async () => {
+    const updated = await api.resetVtsCalibration();
+    setCalibrationState(updated);
+    showToast('已恢复当前模型默认参数范围与视觉中心', 'ok');
   };
 
   const handleSwitchVtsMode = async (driverMode: VTSDriverMode) => {
@@ -789,6 +856,11 @@ export const App: React.FC = () => {
           onStyleChange={handleStyleChange}
           recomputing={recomputing}
           lastRecomputeMs={lastRecomputeMs}
+          vtsConnected={vtsStatus.connected}
+          calibrationState={calibrationState}
+          onUpdateCalibration={handleUpdateCalibration}
+          onPreviewCalibrationParam={handlePreviewCalibrationParam}
+          onResetCalibration={handleResetCalibration}
         />
       </div>
 

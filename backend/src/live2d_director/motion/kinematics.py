@@ -1136,10 +1136,10 @@ class KinematicsEngine:
 
                     kind = int(rng.integers(0, 5))
                     if kind == 0:
-                        # 微歪头思考 + 轻瞥眼神
-                        hz[mask] += side * 0.18 * scale * bell
-                        gaze_x[mask] += side * 0.16 * scale * bell
-                        gaze_y[mask] += 0.12 * scale * bell
+                        # 微歪头思考 + 极克制轻瞥眼神（收敛约 60% 防眼神乱飘）
+                        hz[mask] += side * 0.16 * scale * bell
+                        gaze_x[mask] += side * 0.06 * scale * bell
+                        gaze_y[mask] += 0.045 * scale * bell
                     elif kind == 1:
                         # 短暂嘴角不对称微扬 + 轻挑单眉
                         smirk[mask] += 0.09 * scale * bell
@@ -1169,6 +1169,6 @@ class KinematicsEngine:
             np.clip(brow_asym, -0.25, 0.25),
             np.clip(smirk, 0.0, 0.20),
             np.clip(lip_part, 0.0, 0.20),
-            np.clip(gaze_x, -0.35, 0.35),
-            np.clip(gaze_y, -0.35, 0.35),
+            np.clip(gaze_x, -0.14, 0.14),
+            np.clip(gaze_y, -0.12, 0.12),
         )

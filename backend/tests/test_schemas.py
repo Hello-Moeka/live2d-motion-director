@@ -27,14 +27,17 @@ from live2d_director.schemas import (
     HotkeyEvent,
     JobProgress,
     JobStatus,
+    ModelCalibration,
     MotionFrame,
     MotionTrack,
+    ParameterRangeOverride,
     PerformanceScript,
     PhonemeSegment,
     PhonemeType,
     ProjectMeta,
     ProjectState,
     StyleControls,
+    VisualCenterConfig,
     VTSConnectionStatus,
     VTSDriverMode,
     VTSParameterValue,
@@ -236,3 +239,38 @@ def test_style_controls_randomness_validation() -> None:
         StyleControls(randomness=-0.01)
     with pytest.raises(ValidationError):
         StyleControls(randomness=1.01)
+
+
+def test_model_calibration_and_visual_center_validation() -> None:
+    default_cal = ModelCalibration()
+    assert default_cal.model_id == "default"
+    assert default_cal.visual_center.gaze_x == pytest.approx(0.0)
+    assert default_cal.visual_center.link_head_to_gaze is True
+    assert default_cal.overrides == {}
+
+    cal = ModelCalibration(
+        model_id="model_abc",
+        visual_center=VisualCenterConfig(
+            gaze_x=0.25, gaze_y=-0.15, head_x=5.0, head_y=-3.0, head_z=2.0, link_head_to_gaze=False
+        ),
+        overrides={
+            "MouthOpen": ParameterRangeOverride(
+                param_id="MouthOpen", enabled=True, out_min=0.05, out_max=0.85, offset=0.02
+            ),
+            "EyeOpenLeft": ParameterRangeOverride(
+                param_id="EyeOpenLeft", enabled=True, out_min=0.0, out_max=0.92
+            ),
+        },
+    )
+    reloaded = ModelCalibration.model_validate_json(cal.model_dump_json())
+    assert reloaded.model_id == "model_abc"
+    assert reloaded.visual_center.gaze_x == pytest.approx(0.25)
+    assert reloaded.visual_center.link_head_to_gaze is False
+    assert reloaded.overrides["MouthOpen"].out_max == pytest.approx(0.85)
+
+    with pytest.raises(ValidationError):
+        ParameterRangeOverride(param_id="MouthOpen", out_min=0.8, out_max=0.2)
+    with pytest.raises(ValidationError):
+        VisualCenterConfig(gaze_x=0.7)
+    with pytest.raises(ValidationError):
+        VisualCenterConfig(head_y=-16.0)

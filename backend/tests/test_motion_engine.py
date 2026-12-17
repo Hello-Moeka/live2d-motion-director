@@ -453,7 +453,7 @@ class TestMotionSynthesizer:
             np.mean([abs(f.eye_open_left - f.eye_open_right) for f in tr_r8_a.frames if f.eye_open_left > 0.65])
         )
         assert eye_asym_r8 > eye_asym_r0 * 5.0
-        assert eye_asym_r8 > 0.008
+        assert 0.005 < eye_asym_r8 < 0.030
 
         # 4. 严禁 >4Hz 高频抽搐毛刺：检查头身主轴频谱 >4Hz 能量占比极低
         freqs = np.fft.rfftfreq(len(hx_a), d=1.0 / 60.0)

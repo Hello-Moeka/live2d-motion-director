@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Crosshair,
   Dices,
   Sliders,
   Sparkles,
@@ -7,14 +8,20 @@ import {
   Wand2,
 } from 'lucide-react';
 import {
+  ModelCalibrationPanel,
+  type CalibrationBoundaryPreview,
+} from './ModelCalibrationPanel';
+import {
   EMOTION_META,
   GAZE_LABELS,
   GESTURE_LABELS,
 } from '../constants/labels';
 import type {
+  CalibrationStateResponse,
   EmotionLabel,
   GazeTarget,
   GestureIntent,
+  ModelCalibration,
   PerformanceScript,
   SelectedTimelineItem,
   StyleControls,
@@ -32,6 +39,18 @@ interface RightInspectorProps {
   onStyleChange: (nextStyle: StyleControls) => void;
   recomputing: boolean;
   lastRecomputeMs: number | null;
+  vtsConnected: boolean;
+  calibrationState: CalibrationStateResponse | null;
+  onUpdateCalibration: (
+    next: ModelCalibration,
+    boundaryPreview?: CalibrationBoundaryPreview,
+  ) => void;
+  onPreviewCalibrationParam: (
+    paramId: string,
+    value: number,
+    extraValues?: Record<string, number>,
+  ) => void;
+  onResetCalibration: () => Promise<void>;
 }
 
 const STYLE_SLIDERS: Array<{
@@ -139,7 +158,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onStyleChange,
   recomputing,
   lastRecomputeMs,
+  vtsConnected,
+  calibrationState,
+  onUpdateCalibration,
+  onPreviewCalibrationParam,
+  onResetCalibration,
 }) => {
+  const [activeTab, setActiveTab] = useState<'style' | 'calibration'>('style');
   const style = script?.style ?? null;
 
   const renderEventEditor = () => {
@@ -626,26 +651,64 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   };
 
   return (
-    <aside className="flex w-[320px] shrink-0 flex-col border-l border-studio-border bg-studio-panel overflow-y-auto">
-      <div className="flex items-center justify-between border-b border-studio-border px-3.5 py-2.5">
-        <div className="flex items-center gap-1.5">
-          <Sliders className="h-3.5 w-3.5 text-sky-300" />
-          <span className="text-xs font-semibold text-slate-200">表演风格与动力学微调</span>
+    <aside className="flex w-[328px] shrink-0 flex-col border-l border-studio-border bg-studio-panel overflow-y-auto">
+      {/* 顶部双 Tab 切换：风格与预设 | 模型适配 / 视觉中心 */}
+      <div className="border-b border-studio-border bg-[#0d111a] p-2">
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#090c12] p-1 border border-studio-border">
+          <button
+            type="button"
+            onClick={() => setActiveTab('style')}
+            className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11px] font-semibold transition ${
+              activeTab === 'style'
+                ? 'bg-studio-elevated text-sky-200 shadow-sm border border-sky-400/40'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <Sliders className="h-3.5 w-3.5" />
+            <span>风格与预设</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('calibration')}
+            className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11px] font-semibold transition ${
+              activeTab === 'calibration'
+                ? 'bg-studio-elevated text-fuchsia-200 shadow-sm border border-fuchsia-400/40'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            <span>模型适配 / 视觉中心</span>
+          </button>
         </div>
-        {recomputing ? (
-          <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300 animate-pulse">
-            重算 60fps...
-          </span>
-        ) : lastRecomputeMs !== null ? (
-          <span className="font-mono text-[10px] text-emerald-300">
-            {Math.round(lastRecomputeMs)}ms
-          </span>
-        ) : null}
+
+        {activeTab === 'style' && (recomputing || lastRecomputeMs !== null) && (
+          <div className="mt-1.5 flex items-center justify-end px-1">
+            {recomputing ? (
+              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300 animate-pulse">
+                重算 60fps...
+              </span>
+            ) : (
+              <span className="font-mono text-[10px] text-emerald-300">
+                轨迹重算 {Math.round(lastRecomputeMs ?? 0)}ms
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex-1 space-y-4 p-3.5">
-        {/* 选中时间轴事件属性编辑器 */}
-        {renderEventEditor()}
+        {activeTab === 'calibration' ? (
+          <ModelCalibrationPanel
+            calibrationState={calibrationState}
+            vtsConnected={vtsConnected}
+            onUpdateCalibration={onUpdateCalibration}
+            onPreviewParam={onPreviewCalibrationParam}
+            onResetCalibration={onResetCalibration}
+          />
+        ) : (
+          <>
+            {/* 选中时间轴事件属性编辑器 */}
+            {renderEventEditor()}
 
         {!style ? (
           <div className="rounded-xl border border-dashed border-studio-border p-6 text-center text-xs text-studio-muted">
@@ -806,6 +869,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
               </div>
             </div>
+          </>
+        )}
           </>
         )}
       </div>

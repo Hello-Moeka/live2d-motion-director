@@ -26,6 +26,9 @@ import soundfile as sf
 
 from live2d_director.api.events import EventHub
 from live2d_director.api.models import (
+    CalibrationParameterMeta,
+    CalibrationPreviewResponse,
+    CalibrationStateResponse,
     ConfigUpdateRequest,
     HealthResponse,
     LLMTestRequest,
@@ -59,6 +62,7 @@ from live2d_director.schemas import (
     InlineTag,
     JobProgress,
     JobStatus,
+    ModelCalibration,
     MotionFrame,
     MotionTrack,
     MusicSection,
@@ -73,6 +77,7 @@ from live2d_director.schemas import (
     VTSExpressionInfo,
     VTSModelCapabilities,
     VTSModelInfo,
+    VTSParameterValue,
     WaveformPeaks,
 )
 
@@ -165,6 +170,207 @@ _PRESET_UI_META: dict[str, tuple[str, str]] = {
     "natural_speech": ("真实交流 · 去人机感", "#34d399"),
     "passionate_speech": ("强重音 · 饱满肢体张力", "#fb923c"),
 }
+
+_CALIBRATION_PARAM_CATALOG: tuple[CalibrationParameterMeta, ...] = (
+    # 口型
+    CalibrationParameterMeta(
+        param_id="MouthOpen",
+        label="嘴部张合",
+        group="mouth",
+        group_label="口型",
+        base_min=0.0,
+        base_max=1.0,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=0.0,
+        step=0.05,
+    ),
+    CalibrationParameterMeta(
+        param_id="MouthSmile",
+        label="嘴角微笑度",
+        group="mouth",
+        group_label="口型",
+        base_min=0.0,
+        base_max=1.0,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=0.5,
+        step=0.05,
+    ),
+    # 眼睛与眉毛
+    CalibrationParameterMeta(
+        param_id="EyeOpenLeft",
+        label="左眼睁开度",
+        group="eyes",
+        group_label="眼睛与眉毛",
+        base_min=0.0,
+        base_max=1.9,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=1.0,
+        step=0.05,
+    ),
+    CalibrationParameterMeta(
+        param_id="EyeOpenRight",
+        label="右眼睁开度",
+        group="eyes",
+        group_label="眼睛与眉毛",
+        base_min=0.0,
+        base_max=1.9,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=1.0,
+        step=0.05,
+    ),
+    CalibrationParameterMeta(
+        param_id="Brows",
+        label="双眉综合高度",
+        group="eyes",
+        group_label="眼睛与眉毛",
+        base_min=0.0,
+        base_max=1.0,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=0.5,
+        step=0.05,
+    ),
+    CalibrationParameterMeta(
+        param_id="BrowLeftY",
+        label="左眉高度",
+        group="eyes",
+        group_label="眼睛与眉毛",
+        base_min=0.0,
+        base_max=1.0,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=0.5,
+        step=0.05,
+    ),
+    CalibrationParameterMeta(
+        param_id="BrowRightY",
+        label="右眉高度",
+        group="eyes",
+        group_label="眼睛与眉毛",
+        base_min=0.0,
+        base_max=1.0,
+        default_min=0.0,
+        default_max=1.0,
+        default_value=0.5,
+        step=0.05,
+    ),
+    # 头部与身体九轴
+    CalibrationParameterMeta(
+        param_id="FaceAngleX",
+        label="头部左右转 (Yaw)",
+        group="body",
+        group_label="头部与身体",
+        base_min=-30.0,
+        base_max=30.0,
+        default_min=-30.0,
+        default_max=30.0,
+        default_value=0.0,
+        step=1.0,
+    ),
+    CalibrationParameterMeta(
+        param_id="FaceAngleY",
+        label="头部上下俯仰 (Pitch)",
+        group="body",
+        group_label="头部与身体",
+        base_min=-30.0,
+        base_max=30.0,
+        default_min=-30.0,
+        default_max=30.0,
+        default_value=0.0,
+        step=1.0,
+    ),
+    CalibrationParameterMeta(
+        param_id="FaceAngleZ",
+        label="头部左右歪头 (Roll)",
+        group="body",
+        group_label="头部与身体",
+        base_min=-30.0,
+        base_max=30.0,
+        default_min=-30.0,
+        default_max=30.0,
+        default_value=0.0,
+        step=1.0,
+    ),
+    CalibrationParameterMeta(
+        param_id="FacePositionX",
+        label="水平位移 X",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+    ),
+    CalibrationParameterMeta(
+        param_id="FacePositionY",
+        label="垂直位移 Y",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+    ),
+    CalibrationParameterMeta(
+        param_id="FacePositionZ",
+        label="景深拉近 Z",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+    ),
+    CalibrationParameterMeta(
+        param_id="SimBodyAngleX",
+        label="独立身体左右转",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+        enhanced_only=True,
+    ),
+    CalibrationParameterMeta(
+        param_id="SimBodyAngleY",
+        label="独立身体俯仰",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+        enhanced_only=True,
+    ),
+    CalibrationParameterMeta(
+        param_id="SimBodyAngleZ",
+        label="独立身体侧倾",
+        group="body",
+        group_label="头部与身体",
+        base_min=-10.0,
+        base_max=10.0,
+        default_min=-10.0,
+        default_max=10.0,
+        default_value=0.0,
+        step=0.5,
+        enhanced_only=True,
+    ),
+)
 
 
 def build_style_presets() -> list[StylePresetInfo]:
@@ -296,6 +502,7 @@ class DirectorRuntime:
             )
         )
         self._registered_custom_params: set[str] = set()
+        self._active_calibration: ModelCalibration = self.store.get_calibration("default")
         self._vts_lock = asyncio.Lock()
 
         # 异步任务注册表
@@ -740,13 +947,183 @@ class DirectorRuntime:
                 self._vts_capabilities = VTSModelCapabilities.model_validate(caps)
 
         self._registered_custom_params = {p.name for p in self._vts_capabilities.custom_parameters}
+        active_model_id = self._resolve_active_model_id()
+        self._active_calibration = self.store.get_calibration(active_model_id)
         if self._vts_mapper is not None:
             update_caps = getattr(self._vts_mapper, "update_capabilities", None) or getattr(
                 self._vts_mapper, "set_capabilities", None
             )
             if callable(update_caps):
                 update_caps(self._vts_capabilities)
+            set_cal = getattr(self._vts_mapper, "set_calibration", None)
+            if callable(set_cal):
+                set_cal(self._active_calibration)
         return self._vts_capabilities
+
+    def _resolve_active_model_id(self) -> str:
+        info = self._vts_capabilities.model_info
+        if self._vts_status.connected and info.model_loaded and info.model_id.strip():
+            return info.model_id.strip()
+        return "default"
+
+    def _build_calibration_parameters(self) -> list[CalibrationParameterMeta]:
+        live_bounds = {
+            p.name: p
+            for p in (
+                *self._vts_capabilities.default_parameters,
+                *self._vts_capabilities.custom_parameters,
+            )
+        }
+        items: list[CalibrationParameterMeta] = []
+        for meta in _CALIBRATION_PARAM_CATALOG:
+            live = live_bounds.get(meta.param_id)
+            if live is not None:
+                base_min = float(live.min)
+                base_max = float(live.max)
+                default_val = float(live.default_value)
+                # 对 EyeOpen 默认上限仍展示生理安全上限（1.0），但允许用户在 base_max 内自由覆写
+                if meta.param_id in ("EyeOpenLeft", "EyeOpenRight"):
+                    def_max = min(base_max, max(default_val, 1.0), 1.05)
+                else:
+                    def_max = base_max
+                items.append(
+                    meta.model_copy(
+                        update={
+                            "base_min": round(base_min, 3),
+                            "base_max": round(base_max, 3),
+                            "default_min": round(base_min, 3),
+                            "default_max": round(def_max, 3),
+                            "default_value": round(default_val, 3),
+                        }
+                    )
+                )
+            else:
+                items.append(meta.model_copy(deep=True))
+        return items
+
+    def get_vts_calibration(self) -> CalibrationStateResponse:
+        model_id = self._resolve_active_model_id()
+        cal = self.store.get_calibration(model_id)
+        self._active_calibration = cal
+        info = self._vts_capabilities.model_info
+        model_name = (
+            info.model_name
+            if (self._vts_status.connected and info.model_loaded and info.model_name)
+            else "默认校准档案"
+        )
+        return CalibrationStateResponse(
+            model_id=model_id,
+            model_name=model_name,
+            connected=self._vts_status.connected,
+            calibration=cal,
+            parameters=self._build_calibration_parameters(),
+        )
+
+    async def update_vts_calibration(
+        self,
+        calibration: ModelCalibration,
+        *,
+        apply_neutral_preview: bool = True,
+    ) -> CalibrationStateResponse:
+        async with self._vts_lock:
+            target_model_id = self._resolve_active_model_id()
+            saved = self.store.save_calibration(calibration.model_copy(update={"model_id": target_model_id}))
+            self._active_calibration = saved
+            if self._vts_mapper is not None:
+                set_cal = getattr(self._vts_mapper, "set_calibration", None)
+                if callable(set_cal):
+                    set_cal(saved)
+            # 若当前非播放状态且 VTS 已连接，且未抑制中性预览，则立即推送一帧所见即所得预览
+            if (
+                apply_neutral_preview
+                and self._vts_status.connected
+                and self._playback.state not in ("playing", "countdown")
+            ):
+                preview_frame = self._last_sent_frame or MotionFrame.neutral()
+                await self._inject_motion_frame(preview_frame)
+            return self.get_vts_calibration()
+
+    async def preview_vts_calibration_param(
+        self,
+        param_id: str,
+        value: float,
+        extra_values: dict[str, float] | None = None,
+    ) -> CalibrationPreviewResponse:
+        """临时把单个或多个联动参数设为指定边界值并叠加当前视觉中心，在单帧内原子注入 VTS 预览。"""
+        params_meta = {item.param_id: item for item in self._build_calibration_parameters()}
+
+        def _clamp_param(pid: str, raw_val: float) -> float:
+            meta = params_meta.get(pid)
+            v = float(raw_val)
+            if meta is not None:
+                v = max(meta.base_min, min(meta.base_max, v))
+            return round(v, 4)
+
+        overrides_map: dict[str, float] = {param_id: _clamp_param(param_id, value)}
+        if extra_values:
+            for extra_pid, extra_val in extra_values.items():
+                if extra_pid:
+                    overrides_map[extra_pid] = _clamp_param(extra_pid, extra_val)
+
+        primary_val = overrides_map[param_id]
+
+        if not self._vts_status.connected or self._vts_client is None:
+            return CalibrationPreviewResponse(
+                param_id=param_id,
+                value=primary_val,
+                applied_values=overrides_map,
+                sent_to_vts=False,
+            )
+
+        base_frame = MotionFrame.neutral()
+        if self._vts_mapper is not None:
+            map_fn = getattr(self._vts_mapper, "map_frame", None)
+            mapped = list(map_fn(base_frame)) if callable(map_fn) else self._fallback_map_frame(base_frame)
+        else:
+            mapped = self._fallback_map_frame(base_frame)
+
+        seen: set[str] = set()
+        new_values: list[Any] = []
+        for entry in mapped:
+            entry_id = entry.id if isinstance(entry, VTSParameterValue) else entry.get("id")
+            if entry_id in overrides_map:
+                new_values.append(VTSParameterValue(id=str(entry_id), value=overrides_map[str(entry_id)], weight=1.0))
+                seen.add(str(entry_id))
+            else:
+                new_values.append(entry)
+        for pid, pval in overrides_map.items():
+            if pid not in seen:
+                new_values.append(VTSParameterValue(id=pid, value=pval, weight=1.0))
+
+        inject_fn = getattr(self._vts_client, "inject_parameters", None) or getattr(
+            self._vts_client, "inject_parameter_data", None
+        )
+        sent = False
+        if callable(inject_fn):
+            res = inject_fn(new_values)
+            if inspect.isawaitable(res):
+                await res
+            sent = True
+
+        return CalibrationPreviewResponse(
+            param_id=param_id,
+            value=primary_val,
+            applied_values=overrides_map,
+            sent_to_vts=sent,
+        )
+
+    async def reset_vts_calibration(self) -> CalibrationStateResponse:
+        async with self._vts_lock:
+            target_model_id = self._resolve_active_model_id()
+            reset_cal = self.store.reset_calibration(target_model_id)
+            self._active_calibration = reset_cal
+            if self._vts_mapper is not None:
+                set_cal = getattr(self._vts_mapper, "set_calibration", None)
+                if callable(set_cal):
+                    set_cal(reset_cal)
+            if self._vts_status.connected and self._playback.state not in ("playing", "countdown"):
+                await self._inject_motion_frame(MotionFrame.neutral())
+            return self.get_vts_calibration()
 
     async def refresh_vts_capabilities(self) -> VTSModelCapabilities:
         async with self._vts_lock:

@@ -1,8 +1,10 @@
 import type {
   AudioMode,
+  CalibrationStateResponse,
   HealthStatus,
   JobProgress,
   LLMTestResponse,
+  ModelCalibration,
   ParameterBindingCheckItem,
   PerformanceScript,
   PlaybackState,
@@ -109,6 +111,33 @@ export const api = {
     requestJson<{ sent_to_vts: boolean }>('/api/vts/hotkey', {
       method: 'POST',
       body: JSON.stringify({ hotkey_id }),
+    }),
+  getVtsCalibration: () => requestJson<CalibrationStateResponse>('/api/vts/calibration'),
+  updateVtsCalibration: (calibration: ModelCalibration, applyNeutralPreview = true) =>
+    requestJson<CalibrationStateResponse>(
+      `/api/vts/calibration?apply_neutral_preview=${applyNeutralPreview ? 'true' : 'false'}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(calibration),
+      },
+    ),
+  previewVtsCalibrationParam: (
+    param_id: string,
+    value: number,
+    extra_values?: Record<string, number>,
+  ) =>
+    requestJson<{
+      param_id: string;
+      value: number;
+      applied_values: Record<string, number>;
+      sent_to_vts: boolean;
+    }>('/api/vts/calibration/preview', {
+      method: 'POST',
+      body: JSON.stringify({ param_id, value, extra_values: extra_values ?? {} }),
+    }),
+  resetVtsCalibration: () =>
+    requestJson<CalibrationStateResponse>('/api/vts/calibration/reset', {
+      method: 'POST',
     }),
 
   // Projects

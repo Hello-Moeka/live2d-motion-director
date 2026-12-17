@@ -19,6 +19,7 @@ from live2d_director.schemas import (
     EmotionLabel,
     EmotionSpan,
     ExpressionEvent,
+    ParameterRangeOverride,
     StyleControls,
 )
 from live2d_director.vts.mock_server import MockVTSServer
@@ -602,3 +603,130 @@ def test_director_instruction_persistence_and_forwarding(
         assert resp2.status_code == 200
         assert seen_instructions[-1] == new_instruction
         assert client.get(f"/api/projects/{pid}").json()["meta"]["director_instruction"] == new_instruction
+
+
+@pytest.mark.asyncio
+async def test_vts_calibration_persistence_hot_update_preview_and_reset(tmp_path: Path) -> None:
+    """端到端验证模型校准持久化、Visual Center 热更新推流、单参数边界预览与一键重置。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+
+    # 未连接 VTS 时也可读取并编辑默认校准档案
+    default_state = runtime.get_vts_calibration()
+    assert default_state.model_id == "default"
+    param_ids = {p.param_id for p in default_state.parameters}
+    assert {"MouthOpen", "MouthSmile", "EyeOpenLeft", "EyeOpenRight", "FaceAngleX", "SimBodyAngleX"} <= param_ids
+
+    async with MockVTSServer(host="127.0.0.1", port=0) as mock_vts:
+        status = await runtime.connect_vts(ws_url=mock_vts.url)
+        assert status.connected is True
+
+        connected_state = runtime.get_vts_calibration()
+        assert connected_state.connected is True
+        assert connected_state.model_id == "mock-model-001"
+
+        # 更新视觉中心与 EyeOpenLeft / MouthOpen 范围覆写，验证持久化 + 即时热更新推流 VTS
+        mock_vts.injected_frames.clear()
+        new_cal = connected_state.calibration.model_copy(
+            update={
+                "visual_center": connected_state.calibration.visual_center.model_copy(
+                    update={
+                        "gaze_x": 0.25,
+                        "gaze_y": -0.15,
+                        "head_x": 4.0,
+                        "link_head_to_gaze": True,
+                    }
+                ),
+                "overrides": {
+                    "MouthOpen": ParameterRangeOverride(
+                        param_id="MouthOpen",
+                        enabled=True,
+                        out_min=0.05,
+                        out_max=0.78,
+                        offset=0.0,
+                    ),
+                    "EyeOpenLeft": ParameterRangeOverride(
+                        param_id="EyeOpenLeft",
+                        enabled=True,
+                        out_min=0.0,
+                        out_max=0.82,
+                        offset=0.0,
+                    ),
+                },
+            }
+        )
+        updated = await runtime.update_vts_calibration(new_cal)
+        assert updated.calibration.visual_center.gaze_x == 0.25
+        assert "MouthOpen" in updated.calibration.overrides
+        assert (tmp_path / "data" / "vts_calibration.json").is_file()
+        # 应已立刻向 VTS 推送一帧预览
+        assert len(mock_vts.injected_frames) >= 1
+        last_vals = mock_vts.injected_frames[-1].values
+        assert abs(last_vals["EyeLeftX"] - 0.25) < 0.05
+        assert abs(last_vals["FaceAngleX"] - (4.0 + 0.25 * 9.0)) < 0.2
+        assert abs(last_vals["EyeOpenLeft"] - 0.82) < 0.05
+
+        # 单参数边界预览：把 MouthOpen 临时张到 0.78 注入 VTS
+        prev_resp = await runtime.preview_vts_calibration_param("MouthOpen", 0.78)
+        assert prev_resp.sent_to_vts is True
+        assert abs(mock_vts.injected_frames[-1].values["MouthOpen"] - 0.78) < 0.01
+
+        # 左右眼联动边界预览：单帧同时写入 EyeOpenLeft 与 EyeOpenRight
+        # 且保存校准时 apply_neutral_preview=False 不覆盖边界姿态
+        prev_count_before = len(mock_vts.injected_frames)
+        await runtime.update_vts_calibration(new_cal, apply_neutral_preview=False)
+        assert len(mock_vts.injected_frames) == prev_count_before
+
+        dual_eye_resp = await runtime.preview_vts_calibration_param(
+            "EyeOpenLeft", 0.35, extra_values={"EyeOpenRight": 0.35}
+        )
+        assert dual_eye_resp.sent_to_vts is True
+        assert dual_eye_resp.applied_values == {"EyeOpenLeft": 0.35, "EyeOpenRight": 0.35}
+        dual_vals = mock_vts.injected_frames[-1].values
+        assert abs(dual_vals["EyeOpenLeft"] - 0.35) < 0.01
+        assert abs(dual_vals["EyeOpenRight"] - 0.35) < 0.01
+
+        # 一键重置校准并同步刷新 VTS 回正
+        reset_state = await runtime.reset_vts_calibration()
+        assert reset_state.calibration.visual_center.gaze_x == 0.0
+        assert reset_state.calibration.overrides == {}
+        assert abs(mock_vts.injected_frames[-1].values["EyeLeftX"]) < 0.02
+
+        await runtime.disconnect_vts()
+
+
+def test_vts_calibration_http_routes(tmp_path: Path) -> None:
+    """验证 /api/vts/calibration REST 路由 GET/PUT/preview/reset 正常响应。"""
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        r_get = client.get("/api/vts/calibration")
+        assert r_get.status_code == 200
+        body = r_get.json()
+        assert body["model_id"] == "default"
+        assert len(body["parameters"]) >= 12
+
+        cal = body["calibration"]
+        cal["visual_center"]["gaze_x"] = -0.2
+        cal["overrides"]["MouthOpen"] = {
+            "param_id": "MouthOpen",
+            "enabled": True,
+            "out_min": 0.0,
+            "out_max": 0.75,
+            "offset": 0.0,
+        }
+        r_put = client.put("/api/vts/calibration", json=cal)
+        assert r_put.status_code == 200
+        assert r_put.json()["calibration"]["visual_center"]["gaze_x"] == -0.2
+
+        r_prev = client.post(
+            "/api/vts/calibration/preview",
+            json={"param_id": "MouthOpen", "value": 0.75},
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["param_id"] == "MouthOpen"
+        assert r_prev.json()["sent_to_vts"] is False
+
+        r_reset = client.post("/api/vts/calibration/reset")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["calibration"]["visual_center"]["gaze_x"] == 0.0
+        assert r_reset.json()["calibration"]["overrides"] == {}

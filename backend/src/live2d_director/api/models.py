@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from live2d_director.schemas import (
     AudioMode,
+    ModelCalibration,
     PerformanceScript,
     StyleControls,
     VTSDriverMode,
@@ -135,6 +136,52 @@ class VTSHotkeyTriggerRequest(BaseModel):
     """手动触发 VTS 热键请求体。"""
 
     hotkey_id: str = Field(..., min_length=1)
+
+
+class CalibrationParameterMeta(BaseModel):
+    """前端参数范围校准面板使用的单个参数分组与范围元数据。"""
+
+    param_id: str
+    label: str
+    group: Literal["mouth", "eyes", "body"]
+    group_label: str
+    base_min: float
+    base_max: float
+    default_min: float
+    default_max: float
+    default_value: float
+    step: float = 0.05
+    enhanced_only: bool = False
+
+
+class CalibrationStateResponse(BaseModel):
+    """当前模型的校准配置与常用参数范围元数据响应。"""
+
+    model_id: str
+    model_name: str
+    connected: bool
+    calibration: ModelCalibration
+    parameters: list[CalibrationParameterMeta]
+
+
+class CalibrationPreviewRequest(BaseModel):
+    """临时将单个或多个联动 VTS 参数设为指定边界值并注入预览的请求体。"""
+
+    param_id: str = Field(..., min_length=1)
+    value: float
+    extra_values: dict[str, float] = Field(
+        default_factory=dict,
+        description="同帧联动的附加参数边界值（如左右眼联动同时预览 EyeOpenLeft 与 EyeOpenRight）",
+    )
+
+
+class CalibrationPreviewResponse(BaseModel):
+    """单参数/联动参数边界预览响应。"""
+
+    param_id: str
+    value: float
+    applied_values: dict[str, float] = Field(default_factory=dict)
+    sent_to_vts: bool
 
 
 class CreateProjectRequest(BaseModel):
