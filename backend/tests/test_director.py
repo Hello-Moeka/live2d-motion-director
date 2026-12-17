@@ -19,6 +19,8 @@ from live2d_director.director import (
     LLMDirectorConfig,
     LocalDirector,
     build_director_messages,
+    filter_director_capabilities,
+    is_likely_outfit_or_accessory,
     match_model_expression,
     parse_inline_tag_effect,
 )
@@ -883,6 +885,7 @@ def test_build_director_messages_supports_seven_presets_and_high_priority_instru
     caps = _make_capabilities()
 
     expected_presets = (
+        "user_tuned_singing",
         "natural_cover_singing",
         "idol_fresh_singing",
         "energetic_singing",
@@ -896,6 +899,7 @@ def test_build_director_messages_supports_seven_presets_and_high_priority_instru
     sys_plain = msgs_plain[0]["content"]
     for preset_name in expected_presets:
         assert preset_name in sys_plain
+    assert "3.5–5 秒" in sys_plain
     assert "高优先级用户导演要求" not in sys_plain
 
     instruction = "高冷御姐人设，克制少笑，副歌多侧颜与慵懒律动"
@@ -987,6 +991,185 @@ def test_local_and_llm_director_camera_focused_gaze_discipline() -> None:
     assert "眼神交流原则" in sys_prompt
     assert "85%–92%" in sys_prompt
     assert "camera" in sys_prompt
+
+
+# ---------------------------------------------------------------------------
+# 6. 从容节奏（>=4.2s 动作冷却 / 合并 <3.5s 零碎情绪）与换装/保留表情保护 (#99)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("脱外套.exp3.json", True),
+        ("换装_制服.exp3.json", True),
+        ("眼镜开关", True),
+        ("猫耳配饰", True),
+        ("outfit_casual.exp3.json", True),
+        ("coat_off.exp3.json", True),
+        ("hair_twin.exp3.json", True),
+        ("ToggleBG", True),
+        ("acc_ribbon.exp3.json", True),
+        ("fox_tail.exp3.json", True),
+        ("angel_wing.exp3.json", True),
+        ("weapon_staff.exp3.json", True),
+        ("smile.exp3.json", False),
+        ("happy_bright.exp3.json", False),
+        ("sad_cry.exp3.json", False),
+        ("shy_blush.exp3.json", False),
+        ("wink_playful.exp3.json", False),
+        ("star_eyes.exp3.json", False),
+        ("chat_smile.exp3.json", False),
+        ("detail_blush.exp3.json", False),
+    ],
+)
+def test_is_likely_outfit_or_accessory_detection(name: str, expected: bool) -> None:
+    assert is_likely_outfit_or_accessory(name) is expected
+
+
+@pytest.mark.asyncio
+async def test_protected_expressions_and_outfit_filtering_local_llm_and_service() -> None:
+    caps = VTSModelCapabilities(
+        model_info=VTSModelInfo(model_loaded=True, model_name="OutfitAvatar", model_id="m_outfit"),
+        expressions=[
+            VTSExpressionInfo(name="微笑", file="smile.exp3.json"),
+            VTSExpressionInfo(name="星星眼", file="star_eyes.exp3.json"),
+            VTSExpressionInfo(name="脱外套", file="coat_off.exp3.json"),
+            VTSExpressionInfo(name="戴眼镜", file="glasses.exp3.json"),
+            VTSExpressionInfo(name="常驻红晕", file="permanent_blush.exp3.json"),
+        ],
+        hotkeys=[
+            VTSHotkeyInfo(name="比心特效", type="TriggerAnimation", hotkey_id="hk_heart_fx"),
+            VTSHotkeyInfo(name="切换常服", type="ToggleExpression", hotkey_id="hk_outfit_switch"),
+            VTSHotkeyInfo(name="常驻动作", type="TriggerAnimation", hotkey_id="hk_keep_locked"),
+        ],
+    )
+
+    filtered = filter_director_capabilities(
+        caps,
+        protected_expressions={"smile.exp3.json", "permanent_blush"},
+        protected_hotkeys={"hk_keep_locked"},
+    )
+    assert filtered is not None
+    assert [e.file for e in filtered.expressions] == ["star_eyes.exp3.json"]
+    assert [h.hotkey_id for h in filtered.hotkeys] == ["hk_heart_fx"]
+
+    # 1. LocalDirector 绝不触发受保护或换装/配饰表情
+    analysis = _make_speech_analysis()
+    local = LocalDirector()
+    local_script = local.direct(
+        analysis,
+        capabilities=caps,
+        protected_expressions={"smile.exp3.json", "permanent_blush.exp3.json"},
+        protected_hotkeys={"hk_keep_locked"},
+    )
+    emitted_exprs = {e.expression for e in local_script.expressions}
+    assert "smile.exp3.json" not in emitted_exprs
+    assert "coat_off.exp3.json" not in emitted_exprs
+    assert "glasses.exp3.json" not in emitted_exprs
+    assert "permanent_blush.exp3.json" not in emitted_exprs
+
+    # 2. LLMDirector 白名单自动剔除受保护/换装项，且若模型仍尝试输出也会被硬拦截
+    llm_payload = {
+        "summary": "测试保护锁拦截",
+        "style": {"preset": "user_tuned_singing", "seed": 42},
+        "emotions": [{"start": 0.0, "end": 6.0, "emotion": "happy", "intensity": 0.8, "reason": "开心"}],
+        "gestures": [{"start": 0.5, "end": 1.4, "intent": "nod_emphasis", "intensity": 0.7, "note": "点头"}],
+        "gaze": [{"start": 0.0, "end": 6.0, "target": "camera", "strength": 0.9}],
+        "expressions": [
+            {"time": 0.3, "expression": "star_eyes.exp3.json", "active": True, "fade_time": 0.25},
+            {"time": 0.5, "expression": "smile.exp3.json", "active": True, "fade_time": 0.25},
+            {"time": 0.8, "expression": "coat_off.exp3.json", "active": False, "fade_time": 0.25},
+        ],
+        "hotkeys": [
+            {"time": 0.4, "hotkey_id": "hk_heart_fx", "label": "比心"},
+            {"time": 0.6, "hotkey_id": "hk_outfit_switch", "label": "换装"},
+            {"time": 0.8, "hotkey_id": "hk_keep_locked", "label": "锁定热键"},
+        ],
+    }
+    mock_client = _MockOpenAIClient(
+        lambda _kw: _make_completion_response(json.dumps(llm_payload, ensure_ascii=False))
+    )
+    llm = LLMDirector(
+        config=LLMDirectorConfig(enabled=True, api_key="sk-test"),
+        client=mock_client,
+    )
+    service = DirectorService(local_director=local, llm_director=llm)
+    res = await service.generate_script_with_metadata(
+        analysis,
+        mode="llm",
+        capabilities=caps,
+        protected_expressions={"smile.exp3.json"},
+        protected_hotkeys={"hk_keep_locked"},
+    )
+    assert res.metadata.effective_source == "llm"
+    # Prompt 中不包含受保护和换装项
+    sent_user_prompt = mock_client.calls[0]["messages"][1]["content"]
+    assert "coat_off.exp3.json" not in sent_user_prompt
+    assert "glasses.exp3.json" not in sent_user_prompt
+    assert "smile.exp3.json" not in sent_user_prompt
+    assert "hk_outfit_switch" not in sent_user_prompt
+    assert "hk_keep_locked" not in sent_user_prompt
+    # 最终输出仅保留合法未保护项，其余被拦截记录
+    assert [e.expression for e in res.script.expressions] == ["star_eyes.exp3.json"]
+    assert set(res.metadata.dropped_invalid_expressions) == {"smile.exp3.json", "coat_off.exp3.json"}
+    assert [h.hotkey_id for h in res.script.hotkeys] == ["hk_heart_fx"]
+    assert set(res.metadata.dropped_invalid_hotkeys) == {"hk_outfit_switch", "hk_keep_locked"}
+
+
+def test_local_director_slowed_gesture_cooldown_and_emotion_merging() -> None:
+    """验证 #99：密集短句长音频下，相邻自动动作冷却 >= 4.2s 且零碎 < 3.5s 情绪被自动合并。"""
+    fps = 60
+    duration = 45.0
+    n = int(duration * fps)
+    rms_norm = [0.78] * n
+    is_speech = [True] * n
+
+    # 构造 22 个密集 1.5s 短句（交替疑问/感叹/开心/难过），测试不碎动、不频切
+    words: list[AlignedWord] = []
+    texts = ("太棒了！", "真的吗？", "好开心呀！", "有点难过。", "猜猜看？", "谢谢大家！")
+    for i in range(22):
+        st = i * 2.0
+        ed = st + 1.4
+        words.append(AlignedWord(text=texts[i % len(texts)], start=st, end=ed, char_offset=i * 4))
+
+    dense_speech = AudioAnalysisResult(
+        audio_sha256="d" * 64,
+        mode=AudioMode.SPEECH,
+        duration=duration,
+        fps=fps,
+        acoustic=AcousticFrames(
+            fps=fps,
+            rms=[0.4] * n,
+            rms_norm=rms_norm,
+            is_speech=is_speech,
+            is_breath=[False] * n,
+            f0_hz=[240.0] * n,
+            f0_norm=[0.6] * n,
+            vibrato=[0.0] * n,
+            vowel_open=[0.5] * n,
+            vowel_spread=[0.3] * n,
+            vowel_round=[0.2] * n,
+        ),
+        words=words,
+    )
+
+    script = LocalDirector().direct(
+        dense_speech,
+        style_override=StyleControls(preset="natural_speech", seed=42, randomness=0.5),
+    )
+
+    # 所有情绪段均被平滑合并为 >= 3.5s（不再出现 1–2s 碎切）
+    assert script.emotions
+    for emo in script.emotions:
+        assert (emo.end - emo.start) >= 3.49
+
+    # 相邻自动姿态动作意图间距均 >= 4.2s
+    postures = [g for g in script.gestures if g.intent != GestureIntent.BREATH_LIFT]
+    assert len(postures) >= 2
+    for prev_g, curr_g in zip(postures, postures[1:], strict=False):
+        assert (curr_g.start - prev_g.start) >= 4.19
+
 
 
 

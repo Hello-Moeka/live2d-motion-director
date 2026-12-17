@@ -23,25 +23,25 @@ See: [.planning/PROJECT.md](file:///e:/OpenCode/Live2D仿真驱动/.planning/PRO
 Phase: 5 of 5 (本地 Web 工作台、音画同步录制与文档完善)
 Plan: 4 of 4 in current phase
 Status: Completed (100%)
-Last activity: 2026-12-17 — 完成强镜头聚焦眼动、三段式停顿同步眨眼与眼睑-视线联动、顶部标尺限定滚轮缩放，以及按模型持久化的参数范围校准与 2D 视觉中心十字准星面板升级
+Last activity: 2026-12-17 — 修复 VTS 651 播放中断，新增 `user_tuned_singing` 精调预设（共 8 套内置）与自定义全局预设、整套配置包导出/导入、换装/常驻表情保护锁、新建工程随机种子、从容动作节奏与时间轴自动多泳道排版
 
 Progress: [██████████] 100%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时 / 7 预设与眼动精修 / 模型校准与视觉中心)
-- Verification summary: `uv run --no-sync pytest -v` **143 passed (26.20s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
+- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时 / 眼动与模型校准 / 8 预设、保护锁、配置包与多泳道排版)
+- Verification summary: `uv run --no-sync pytest -v` **170 passed (27.31s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
 
 **By Phase:**
 
 | Phase | Plans | Status | Key Verification |
 |-------|-------|--------|------------------|
-| 1. 项目脚手架与 VTS 双模式通讯驱动 | 3/3 | Complete | `test_schemas` 15 + `test_vts_*` 23 = 38 passed（含 `ModelCalibration` 热更新与视觉中心偏移） |
+| 1. 项目脚手架与 VTS 双模式通讯驱动 | 3/3 | Complete | `test_schemas` 16 + `test_vts_*` 23 = 39 passed（含 `ModelCalibration` 保护锁与视觉中心） |
 | 2. 音频处理、人声分离与台本强对齐 | 3/3 | Complete | `test_audio_*` 24 passed + RTX 3090 CUDA `faster-whisper` & 进程内 `demucs` 实测通过 |
-| 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 31 passed（7 套预设、5 模态语汇、强镜头聚焦、三段式停顿眨眼与眼睑联动） |
-| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 30 passed（85%–92% 镜头聚焦原则、流式保活、附加提示词与连通性测速） |
-| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 9 + `test_api` 11 + 标尺滚轮缩放 + 模型适配/2D 视觉中心面板 + 文档 |
+| 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 32 passed（8 套预设含 `user_tuned_singing`、8–16 拍从容语汇与眼动精修） |
+| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 52 passed（4.2s 动作冷却、换装/配饰自动保护、85%–92% 镜头聚焦与流式防超时） |
+| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 10 + `test_api` 13 + 防 651 容错/自定义预设/配置包/多泳道时间轴/保护锁 UI |
 
 ## Accumulated Context
 
@@ -74,5 +74,5 @@ None.
 ## Session Continuity
 
 Last session: 2026-12-17
-Stopped at: 完成眼动聚焦/三段式眨眼、顶部标尺滚轮缩放、模型参数范围校准与 2D 视觉中心面板及 Git 提交
+Stopped at: 完成防 VTS 651 中断、精调/自定义全局预设、配置包导入导出、换装保护锁、多泳道时间轴及 Git 提交
 Resume file: None

@@ -5,7 +5,9 @@ import {
   Crosshair,
   Eye,
   Link2,
+  Lock,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
@@ -14,7 +16,18 @@ import type {
   ModelCalibration,
   ParameterRangeOverride,
   VisualCenterConfig,
+  VTSModelCapabilities,
 } from '../types/api';
+
+const OUTFIT_ACCESSORY_KEYWORDS = [
+  '衣', '服', '装', '外套', '帽', '发', '眼镜', '配饰', '饰', '耳', '尾', '翅', '武器', '背景', '换装', '脱',
+  'outfit', 'cloth', 'dress', 'coat', 'jacket', 'hair', 'hat', 'glasses', 'accessory', 'acc', 'wing', 'tail', 'weapon', 'bg', 'background',
+];
+
+function isLikelyOutfitOrAccessory(text: string): boolean {
+  const lower = text.toLowerCase();
+  return OUTFIT_ACCESSORY_KEYWORDS.some((kw) => lower.includes(kw));
+}
 
 export interface CalibrationBoundaryPreview {
   paramId: string;
@@ -24,6 +37,7 @@ export interface CalibrationBoundaryPreview {
 
 interface ModelCalibrationPanelProps {
   calibrationState: CalibrationStateResponse | null;
+  capabilities: VTSModelCapabilities | null;
   vtsConnected: boolean;
   onUpdateCalibration: (
     next: ModelCalibration,
@@ -54,6 +68,7 @@ function roundStep(v: number, step: number): number {
 
 export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
   calibrationState,
+  capabilities,
   vtsConnected,
   onUpdateCalibration,
   onPreviewParam,
@@ -63,6 +78,7 @@ export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
     mouth: true,
     eyes: true,
     body: false,
+    protection: true,
   });
   const [linkEyes, setLinkEyes] = useState(true);
   const [liveBoundaryPreview, setLiveBoundaryPreview] = useState(true);
@@ -235,6 +251,34 @@ export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
       setResetting(false);
     }
   };
+
+  const protectedExprs = calibration.protected_expressions ?? [];
+  const protectedHks = calibration.protected_hotkeys ?? [];
+
+  const toggleProtectedExpression = (file: string) => {
+    const exists = protectedExprs.includes(file);
+    const next = exists
+      ? protectedExprs.filter((item) => item !== file)
+      : [...protectedExprs, file];
+    onUpdateCalibration({
+      ...calibration,
+      protected_expressions: next,
+    });
+  };
+
+  const toggleProtectedHotkey = (hotkeyId: string) => {
+    const exists = protectedHks.includes(hotkeyId);
+    const next = exists
+      ? protectedHks.filter((item) => item !== hotkeyId)
+      : [...protectedHks, hotkeyId];
+    onUpdateCalibration({
+      ...calibration,
+      protected_hotkeys: next,
+    });
+  };
+
+  const discoveredExprs = capabilities?.expressions ?? [];
+  const discoveredHks = capabilities?.hotkeys ?? [];
 
   return (
     <div className="space-y-4 text-xs">
@@ -561,6 +605,153 @@ export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
             </div>
           );
         })}
+      </section>
+
+      {/* 3. 保留表情 / 换装保护锁（禁止导演误触换装、发饰或常驻动作） */}
+      <section className="overflow-hidden rounded-xl border border-amber-500/35 bg-[#12100a]">
+        <button
+          type="button"
+          onClick={() =>
+            setOpenGroups((prev) => ({ ...prev, protection: !(prev.protection ?? true) }))
+          }
+          className="flex w-full items-center justify-between px-3 py-2 text-left hover:bg-amber-500/10 transition"
+        >
+          <div className="flex items-center gap-1.5">
+            {openGroups.protection ? (
+              <ChevronDown className="h-3.5 w-3.5 text-amber-300" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-amber-400/70" />
+            )}
+            <ShieldCheck className="h-3.5 w-3.5 text-amber-300" />
+            <span className="font-semibold text-amber-200">保留表情 / 换装保护锁</span>
+          </div>
+          <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 border border-amber-400/35">
+            已锁 {protectedExprs.length + protectedHks.length}
+          </span>
+        </button>
+
+        {openGroups.protection && (
+          <div className="border-t border-amber-500/25 p-2.5 space-y-2.5">
+            <p className="text-[10px] leading-relaxed text-slate-400">
+              勾选锁定的表情或热键将被移出导演可用白名单且播放循环绝不自动触发，防止误关衣服、发饰、背景或常驻表情。
+            </p>
+
+            {/* 表情列表 */}
+            <div className="space-y-1">
+              <div className="text-[10px] font-medium text-slate-300">
+                模型表情 (.exp3.json) · {discoveredExprs.length} 项
+              </div>
+              {discoveredExprs.length === 0 && protectedExprs.length === 0 ? (
+                <div className="rounded border border-dashed border-studio-border px-2.5 py-2 text-[10px] text-studio-muted">
+                  连接 VTube Studio 后自动列出当前模型的全部表情
+                </div>
+              ) : (
+                <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                  {discoveredExprs.map((expr) => {
+                    const locked = protectedExprs.includes(expr.file);
+                    const suspected = isLikelyOutfitOrAccessory(`${expr.name} ${expr.file}`);
+                    return (
+                      <label
+                        key={expr.file}
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px] transition ${
+                          locked
+                            ? 'border-amber-400/60 bg-amber-500/15 text-amber-100'
+                            : 'border-studio-border bg-[#0b0f17] text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={locked}
+                            onChange={() => toggleProtectedExpression(expr.file)}
+                            className="accent-amber-400 cursor-pointer"
+                          />
+                          <span className="truncate font-medium">
+                            {expr.name || expr.file}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {suspected && (
+                            <span className="rounded bg-rose-500/20 px-1 py-0.5 text-[9px] text-rose-200 border border-rose-400/35">
+                              疑似换装/配饰
+                            </span>
+                          )}
+                          {locked && <Lock className="h-3 w-3 text-amber-300" />}
+                        </div>
+                      </label>
+                    );
+                  })}
+                  {protectedExprs
+                    .filter((f) => !discoveredExprs.some((e) => e.file === f))
+                    .map((file) => (
+                      <label
+                        key={file}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-amber-400/50 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-100"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={() => toggleProtectedExpression(file)}
+                            className="accent-amber-400 cursor-pointer"
+                          />
+                          <span className="truncate font-mono">{file}</span>
+                        </div>
+                        <Lock className="h-3 w-3 shrink-0 text-amber-300" />
+                      </label>
+                    ))}
+                </div>
+              )}
+            </div>
+
+            {/* 热键列表 */}
+            {(discoveredHks.length > 0 || protectedHks.length > 0) && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium text-slate-300">
+                  模型热键 (Hotkeys) · {discoveredHks.length} 项
+                </div>
+                <div className="max-h-32 overflow-y-auto space-y-1 pr-0.5">
+                  {discoveredHks.map((hk) => {
+                    const locked = protectedHks.includes(hk.hotkey_id);
+                    const suspected = isLikelyOutfitOrAccessory(
+                      `${hk.name} ${hk.description} ${hk.file}`,
+                    );
+                    return (
+                      <label
+                        key={hk.hotkey_id}
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px] transition ${
+                          locked
+                            ? 'border-amber-400/60 bg-amber-500/15 text-amber-100'
+                            : 'border-studio-border bg-[#0b0f17] text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={locked}
+                            onChange={() => toggleProtectedHotkey(hk.hotkey_id)}
+                            className="accent-amber-400 cursor-pointer"
+                          />
+                          <span className="truncate font-medium">
+                            {hk.name || hk.hotkey_id}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {suspected && (
+                            <span className="rounded bg-rose-500/20 px-1 py-0.5 text-[9px] text-rose-200 border border-rose-400/35">
+                              疑似换装/配饰
+                            </span>
+                          )}
+                          {locked && <Lock className="h-3 w-3 text-amber-300" />}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </section>
     </div>
   );

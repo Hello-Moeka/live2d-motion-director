@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, model_validator
 
 from live2d_director.schemas.audio import AudioMode
+from live2d_director.schemas.vts import ModelCalibration
 
 
 def _short_id(prefix: str) -> str:
@@ -158,3 +159,32 @@ class PerformanceScript(BaseModel):
     gaze: list[GazeEvent] = Field(default_factory=list)
     expressions: list[ExpressionEvent] = Field(default_factory=list)
     hotkeys: list[HotkeyEvent] = Field(default_factory=list)
+
+
+class CustomGlobalPreset(BaseModel):
+    """用户保存的全局自定义表演预设（可跨项目复用与导入导出）。"""
+
+    id: str = Field(..., min_length=1, description="全局自定义预设唯一 ID")
+    name: str = Field(..., min_length=1, max_length=80, description="预设显示名称")
+    description: str = Field(default="", max_length=240, description="预设风格说明")
+    recommended_mode: Literal["singing", "speech"] = Field(
+        default="singing", description="推荐适用场景模式"
+    )
+    base_preset: str = Field(default="user_tuned_singing", description="所基于的内置物理预设 key")
+    style: StyleControls = Field(default_factory=StyleControls)
+    director_instruction: str = Field(default="", description="随预设保存的默认附加导演提示词")
+    created_at: str = Field(default="", description="创建时间 ISO 字符串")
+
+
+class ConfigBundle(BaseModel):
+    """全局配置、模型校准与自定义预设一键导入导出包。"""
+
+    version: str = Field(default="1.0", description="导出包格式版本")
+    exported_at: str = Field(default="", description="导出时间 ISO 字符串")
+    app_config: dict[str, Any] = Field(default_factory=dict, description="不含明文密钥的脱敏应用配置")
+    vts_calibrations: dict[str, ModelCalibration] = Field(
+        default_factory=dict, description="按 model_id 组织的全部模型参数校准档案"
+    )
+    custom_presets: list[CustomGlobalPreset] = Field(
+        default_factory=list, description="用户保存的全局自定义表演预设列表"
+    )

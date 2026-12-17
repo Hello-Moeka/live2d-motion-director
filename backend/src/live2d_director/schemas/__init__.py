@@ -16,6 +16,8 @@ from live2d_director.schemas.audio import (
 from live2d_director.schemas.motion import MotionFrame, MotionTrack
 from live2d_director.schemas.project import JobProgress, JobStatus, ProjectMeta, ProjectState
 from live2d_director.schemas.script import (
+    ConfigBundle,
+    CustomGlobalPreset,
     EmotionLabel,
     EmotionSpan,
     ExpressionEvent,
@@ -87,6 +89,8 @@ __all__ = [
     "HotkeyEvent",
     "StyleControls",
     "PerformanceScript",
+    "CustomGlobalPreset",
+    "ConfigBundle",
     # motion
     "MotionFrame",
     "MotionTrack",

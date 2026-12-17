@@ -1,6 +1,8 @@
 import type {
   AudioMode,
   CalibrationStateResponse,
+  ConfigBundle,
+  ConfigBundleImportResponse,
   HealthStatus,
   JobProgress,
   LLMTestResponse,
@@ -60,6 +62,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getPresets: () => requestJson<StylePresetInfo[]>('/api/presets'),
+  createCustomPreset: (payload: {
+    name: string;
+    description?: string;
+    recommended_mode: AudioMode;
+    base_preset: string;
+    style: StyleControls;
+    director_instruction?: string;
+  }) =>
+    requestJson<StylePresetInfo>('/api/presets/custom', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteCustomPreset: (presetId: string) =>
+    requestJson<{ deleted: boolean; preset_id: string }>(`/api/presets/custom/${presetId}`, {
+      method: 'DELETE',
+    }),
+  exportConfigBundle: () => requestJson<ConfigBundle>('/api/config/export-bundle'),
+  importConfigBundle: (bundle: ConfigBundle) =>
+    requestJson<ConfigBundleImportResponse>('/api/config/import-bundle', {
+      method: 'POST',
+      body: JSON.stringify(bundle),
+    }),
 
   // VTS
   getVtsStatus: () => requestJson<VTSConnectionStatus>('/api/vts/status'),

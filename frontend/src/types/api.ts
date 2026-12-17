@@ -131,6 +131,8 @@ export interface ModelCalibration {
   model_id: string;
   visual_center: VisualCenterConfig;
   overrides: Record<string, ParameterRangeOverride>;
+  protected_expressions?: string[];
+  protected_hotkeys?: string[];
 }
 
 export interface CalibrationParameterMeta {
@@ -288,6 +290,7 @@ export interface ProjectMeta {
   audio_path: string | null;
   script_text: string;
   director_instruction?: string;
+  default_seed?: number | null;
   separate_vocals: boolean;
   driver_mode: VTSDriverMode;
   audio_offset_ms: number;
@@ -367,6 +370,36 @@ export interface StylePresetInfo {
   recommended_mode: AudioMode;
   accent_color: string;
   style: StyleControls;
+  is_custom?: boolean;
+  base_preset?: string;
+  director_instruction?: string;
+}
+
+export interface CustomGlobalPreset {
+  id: string;
+  name: string;
+  description: string;
+  recommended_mode: AudioMode;
+  base_preset: string;
+  style: StyleControls;
+  director_instruction: string;
+  created_at: string;
+}
+
+export interface ConfigBundle {
+  version: string;
+  exported_at: string;
+  app_config: Record<string, unknown>;
+  vts_calibrations: Record<string, ModelCalibration>;
+  custom_presets: CustomGlobalPreset[];
+}
+
+export interface ConfigBundleImportResponse {
+  imported_calibrations: number;
+  imported_presets: number;
+  config: PublicConfig;
+  calibration: CalibrationStateResponse;
+  presets: StylePresetInfo[];
 }
 
 export interface ScriptUpdateResponse {

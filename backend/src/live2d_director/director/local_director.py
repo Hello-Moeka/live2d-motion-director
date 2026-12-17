@@ -16,6 +16,7 @@ from __future__ import annotations
 import difflib
 import random
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -354,6 +355,123 @@ _TEXT_EMOTION_CUES: tuple[tuple[EmotionLabel, tuple[str, ...]], ...] = (
 )
 
 _SENTENCE_BREAK_RE = re.compile(r"[。！？!?；;…\n]+")
+
+# 换装 / 配饰 / 常驻开关保护关键词（避免导演误触或误关用户衣服、发型、饰品、背景等）
+_OUTFIT_ZH_KEYWORDS: tuple[str, ...] = (
+    "换装",
+    "外套",
+    "眼镜",
+    "配饰",
+    "武器",
+    "背景",
+    "衣",
+    "服",
+    "装",
+    "帽",
+    "发",
+    "饰",
+    "耳",
+    "尾",
+    "翅",
+    "脱",
+)
+_OUTFIT_EN_SUBSTRINGS: tuple[str, ...] = (
+    "outfit",
+    "cloth",
+    "dress",
+    "coat",
+    "jacket",
+    "hair",
+    "glasses",
+    "accessory",
+    "weapon",
+    "background",
+)
+_OUTFIT_EN_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(hat|acc|wing|wings|tail|tails|bg)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_likely_outfit_or_accessory(name: str) -> bool:
+    """判断表情/热键名称是否疑似换装、外套、配饰、发型、武器或背景开关。"""
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    stem = re.sub(r"\.(exp3|motion3)\.json$", "", raw, flags=re.IGNORECASE)
+    low = stem.lower()
+
+    if any(kw in stem for kw in _OUTFIT_ZH_KEYWORDS):
+        return True
+    if any(kw in low for kw in _OUTFIT_EN_SUBSTRINGS):
+        return True
+    # 支持驼峰拆词后匹配短英文词元（如 ToggleBG / CatHat / FoxTail / AngelWing / Acc01）
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1_\2", stem).lower()
+    if _OUTFIT_EN_TOKEN_RE.search(spaced):
+        return True
+    return False
+
+
+def _normalize_protected_keys(items: Collection[str] | None) -> set[str]:
+    keys: set[str] = set()
+    if not items:
+        return keys
+    for raw in items:
+        s = str(raw).strip().lower()
+        if not s:
+            continue
+        keys.add(s)
+        keys.add(s.removesuffix(".exp3.json"))
+    return keys
+
+
+def filter_director_capabilities(
+    capabilities: VTSModelCapabilities | None,
+    *,
+    protected_expressions: Collection[str] | None = None,
+    protected_hotkeys: Collection[str] | None = None,
+    exclude_outfit_accessories: bool = True,
+) -> VTSModelCapabilities | None:
+    """从 VTS 模型能力白名单中剔除受保护或疑似换装/配饰的表情与热键。"""
+    if capabilities is None:
+        return None
+
+    prot_exprs = _normalize_protected_keys(protected_expressions)
+    prot_hotkeys = {str(h).strip().lower() for h in (protected_hotkeys or ()) if str(h).strip()}
+
+    allowed_expressions: list[VTSExpressionInfo] = []
+    for expr in capabilities.expressions:
+        file_low = expr.file.strip().lower()
+        stem_low = file_low.removesuffix(".exp3.json")
+        name_low = expr.name.strip().lower()
+        if file_low in prot_exprs or stem_low in prot_exprs or (name_low and name_low in prot_exprs):
+            continue
+        if exclude_outfit_accessories and (
+            is_likely_outfit_or_accessory(expr.file) or is_likely_outfit_or_accessory(expr.name)
+        ):
+            continue
+        allowed_expressions.append(expr)
+
+    allowed_hotkeys: list[VTSHotkeyInfo] = []
+    for hk in capabilities.hotkeys:
+        hk_id_low = hk.hotkey_id.strip().lower()
+        hk_name_low = hk.name.strip().lower()
+        if hk_id_low in prot_hotkeys or (hk_name_low and hk_name_low in prot_hotkeys):
+            continue
+        if exclude_outfit_accessories and (
+            is_likely_outfit_or_accessory(hk.name)
+            or is_likely_outfit_or_accessory(hk.file)
+            or is_likely_outfit_or_accessory(hk.description)
+        ):
+            continue
+        allowed_hotkeys.append(hk)
+
+    return capabilities.model_copy(
+        update={
+            "expressions": allowed_expressions,
+            "hotkeys": allowed_hotkeys,
+        }
+    )
 
 
 def _normalize_token(text: str) -> str:
@@ -716,8 +834,16 @@ class _PhraseSpan:
 class LocalDirector:
     """纯本地离线导演基线引擎（零外网依赖、支持随机 Take 演绎与模型表情模糊匹配）。"""
 
-    def __init__(self, *, default_fade_time: float = 0.25) -> None:
+    def __init__(
+        self,
+        *,
+        default_fade_time: float = 0.25,
+        min_gesture_cooldown_sec: float = 4.2,
+        min_emotion_span_sec: float = 3.5,
+    ) -> None:
         self.default_fade_time = max(0.0, min(2.0, float(default_fade_time)))
+        self.min_gesture_cooldown_sec = max(0.0, float(min_gesture_cooldown_sec))
+        self.min_emotion_span_sec = max(0.0, float(min_emotion_span_sec))
 
     def direct(
         self,
@@ -725,12 +851,21 @@ class LocalDirector:
         *,
         capabilities: VTSModelCapabilities | None = None,
         style_override: StyleControls | None = None,
+        protected_expressions: Collection[str] | None = None,
+        protected_hotkeys: Collection[str] | None = None,
     ) -> PerformanceScript:
         """基于完整音频分析结果离线编排严格符合 ``PerformanceScript`` 的多轨剧本。"""
         duration = max(0.0, float(analysis.duration))
         style = self._resolve_style(analysis, style_override)
         randomness = max(0.0, min(1.0, float(style.randomness)))
         rng = random.Random(style.seed * 104729 + 17)
+        effective_caps = filter_director_capabilities(
+            capabilities,
+            protected_expressions=protected_expressions,
+            protected_hotkeys=protected_hotkeys,
+            exclude_outfit_accessories=True,
+        )
+        prot_expr_keys = _normalize_protected_keys(protected_expressions)
 
         id_counters: dict[str, int] = {"emo": 0, "ges": 0, "gaz": 0, "exp": 0, "hk": 0}
 
@@ -790,18 +925,17 @@ class LocalDirector:
         expression_events: list[ExpressionEvent] = []
         hotkey_events: list[HotkeyEvent] = []
 
-        # 2. 基于音乐段落与分句声学/文本特征生成基础情绪轨
-        emotions.extend(
-            self._build_base_emotions(
-                analysis=analysis,
-                phrases=phrases,
-                next_id=_next_id,
-                jitter_intensity=_jitter_intensity,
-                jitter_time=_jitter_time,
-            )
+        # 2. 基于音乐段落与分句声学/文本特征生成基础情绪轨，并合并 < 3.5s 的零碎相邻情绪段
+        base_emotions = self._build_base_emotions(
+            analysis=analysis,
+            phrases=phrases,
+            next_id=_next_id,
+            jitter_intensity=_jitter_intensity,
+            jitter_time=_jitter_time,
         )
+        emotions.extend(self._merge_short_emotions(base_emotions, min_span_sec=self.min_emotion_span_sec))
 
-        # 3. 声学与音乐结构驱动的动作意图（高能、高音、颤音、换气、静默、副歌/间奏）
+        # 3. 声学与音乐结构驱动的动作意图（高能、高音、颤音、换气、静默、副歌/间奏），并施加 >= 4.2s 冷却间隔
         last_dir = 0.0
         acoustic_gestures, last_dir = self._build_acoustic_and_section_gestures(
             analysis=analysis,
@@ -813,7 +947,12 @@ class LocalDirector:
             pick_direction=_pick_direction,
             initial_dir=last_dir,
         )
-        gestures.extend(acoustic_gestures)
+        gestures.extend(
+            self._apply_gesture_cooldown(
+                acoustic_gestures,
+                min_cooldown_sec=self.min_gesture_cooldown_sec,
+            )
+        )
 
         # 4. 视线轨迹（主体 85%–92% 稳稳聚焦镜头，仅在长间奏/换气/情绪转折处安排克制短促偏移）
         gaze_events.extend(
@@ -879,9 +1018,9 @@ class LocalDirector:
                         )
                     )
 
-            # 表情匹配（若提供模型能力则严格匹配真实 .exp3.json）
+            # 表情匹配（若提供模型能力则严格匹配过滤后的真实 .exp3.json，绝不误触受保护/换装表情）
             if effect.expression_hint is not None:
-                matched_expr = match_model_expression(effect.expression_hint, capabilities)
+                matched_expr = match_model_expression(effect.expression_hint, effective_caps)
                 if matched_expr is not None:
                     self._append_expression_pair(
                         expression_events,
@@ -891,20 +1030,27 @@ class LocalDirector:
                         end=span_end,
                         duration=duration,
                     )
-                elif capabilities is None:
-                    # 离线无模型探测时，对显式标签保留逻辑表情名，方便后续映射或编辑
-                    self._append_expression_pair(
-                        expression_events,
-                        next_id=_next_id,
-                        expression=effect.expression_hint,
-                        start=span_start,
-                        end=span_end,
-                        duration=duration,
-                    )
+                elif effective_caps is None:
+                    hint_key = effect.expression_hint.strip().lower()
+                    hint_stem = hint_key.removesuffix(".exp3.json")
+                    if (
+                        hint_key not in prot_expr_keys
+                        and hint_stem not in prot_expr_keys
+                        and not is_likely_outfit_or_accessory(effect.expression_hint)
+                    ):
+                        # 离线无模型探测时，对非保护显式标签保留逻辑表情名，方便后续映射或编辑
+                        self._append_expression_pair(
+                            expression_events,
+                            next_id=_next_id,
+                            expression=effect.expression_hint,
+                            start=span_start,
+                            end=span_end,
+                            duration=duration,
+                        )
 
-            # 热键匹配（仅当模型存在匹配热键时触发）
-            if effect.hotkey_hint is not None and capabilities is not None:
-                matched_hk = match_model_hotkey(effect.hotkey_hint, capabilities)
+            # 热键匹配（仅当模型过滤后的安全热键存在匹配时触发）
+            if effect.hotkey_hint is not None and effective_caps is not None:
+                matched_hk = match_model_hotkey(effect.hotkey_hint, effective_caps)
                 if matched_hk is not None:
                     hotkey_events.append(
                         HotkeyEvent(
@@ -919,12 +1065,12 @@ class LocalDirector:
         if tag_emotion_overrides:
             emotions = self._merge_emotion_overrides(emotions, tag_emotion_overrides, next_id=_next_id)
 
-        # 6. 若提供了 VTS 模型能力，为未由标签触发的高置信情绪段落自动匹配真实 .exp3.json 表情
-        if capabilities is not None and capabilities.expressions:
+        # 6. 若提供了过滤后的 VTS 模型能力，为未由标签触发的高置信情绪段落自动匹配真实 .exp3.json 表情
+        if effective_caps is not None and effective_caps.expressions:
             self._auto_bind_emotion_expressions(
                 emotions=emotions,
                 existing_events=expression_events,
-                capabilities=capabilities,
+                capabilities=effective_caps,
                 duration=duration,
                 next_id=_next_id,
             )
@@ -946,7 +1092,7 @@ class LocalDirector:
         sanitized, _, _ = sanitize_performance_script(
             raw_script,
             duration=duration,
-            capabilities=capabilities,
+            capabilities=effective_caps,
         )
         return sanitized
 
@@ -1646,6 +1792,108 @@ class LocalDirector:
             if ph.start - 0.15 <= start <= ph.end + 0.05 and ph.end - start >= 0.45:
                 return min(duration, max(ph.end, start + 0.6))
         return min(duration, start + default_dur)
+
+    @staticmethod
+    def _merge_short_emotions(
+        spans: list[EmotionSpan],
+        *,
+        min_span_sec: float = 3.5,
+    ) -> list[EmotionSpan]:
+        """合并同情绪相邻区间及短于 ``min_span_sec``（默认 3.5s）的零碎情绪段，保持表演从容自然。"""
+        if len(spans) <= 1 or min_span_sec <= 0.0:
+            return list(spans)
+
+        def _collapse_same(items: list[EmotionSpan]) -> list[EmotionSpan]:
+            out: list[EmotionSpan] = []
+            for sp in sorted(items, key=lambda x: (x.start, x.end)):
+                if out and out[-1].emotion == sp.emotion:
+                    prev = out[-1]
+                    out[-1] = prev.model_copy(
+                        update={
+                            "end": round(max(prev.end, sp.end), 4),
+                            "intensity": round(max(prev.intensity, sp.intensity), 3),
+                        }
+                    )
+                else:
+                    out.append(sp)
+            return out
+
+        merged = _collapse_same(spans)
+        while len(merged) > 1:
+            shortest_idx: int | None = None
+            shortest_dur = min_span_sec
+            for idx, sp in enumerate(merged):
+                dur = sp.end - sp.start
+                if dur < shortest_dur - 1e-6:
+                    shortest_dur = dur
+                    shortest_idx = idx
+            if shortest_idx is None:
+                break
+
+            short_sp = merged[shortest_idx]
+            if shortest_idx == 0:
+                nxt = merged[1]
+                merged[1] = nxt.model_copy(update={"start": short_sp.start})
+                merged.pop(0)
+            elif shortest_idx == len(merged) - 1:
+                prev = merged[-2]
+                merged[-2] = prev.model_copy(update={"end": short_sp.end})
+                merged.pop()
+            else:
+                prev = merged[shortest_idx - 1]
+                nxt = merged[shortest_idx + 1]
+                if (prev.end - prev.start) >= (nxt.end - nxt.start):
+                    merged[shortest_idx - 1] = prev.model_copy(update={"end": short_sp.end})
+                else:
+                    merged[shortest_idx + 1] = nxt.model_copy(update={"start": short_sp.start})
+                merged.pop(shortest_idx)
+            merged = _collapse_same(merged)
+
+        return merged
+
+    @staticmethod
+    def _apply_gesture_cooldown(
+        gestures: list[GestureEvent],
+        *,
+        min_cooldown_sec: float = 4.2,
+    ) -> list[GestureEvent]:
+        """对自动生成的动作意图施加最小冷却间隔（默认 >= 4.2s），避免高频碎动切换。"""
+        if len(gestures) <= 1 or min_cooldown_sec <= 0.0:
+            return sorted(gestures, key=lambda g: (g.start, g.end))
+
+        priority_rank: dict[GestureIntent, int] = {
+            GestureIntent.HIGH_NOTE_LIFT: 3,
+            GestureIntent.EYES_CLOSED_SINGING: 3,
+            GestureIntent.SWAY_GROOVE: 2,
+            GestureIntent.NOD_EMPHASIS: 2,
+            GestureIntent.HEAD_TILT_CURIOUS: 2,
+            GestureIntent.LEAN_IN: 1,
+            GestureIntent.LOOK_AWAY_THINK: 1,
+            GestureIntent.BREATH_LIFT: 1,
+        }
+
+        breaths = sorted(
+            [g for g in gestures if g.intent == GestureIntent.BREATH_LIFT],
+            key=lambda g: (g.start, -g.intensity),
+        )
+        postures = sorted(
+            [g for g in gestures if g.intent != GestureIntent.BREATH_LIFT],
+            key=lambda g: (-priority_rank.get(g.intent, 1), -g.intensity, g.start),
+        )
+
+        kept_breaths: list[GestureEvent] = []
+        last_breath_start = -1e9
+        for b in breaths:
+            if b.start - last_breath_start >= min_cooldown_sec - 1e-6:
+                kept_breaths.append(b)
+                last_breath_start = b.start
+
+        kept_postures: list[GestureEvent] = []
+        for g in postures:
+            if all(abs(g.start - existing.start) >= min_cooldown_sec - 1e-6 for existing in kept_postures):
+                kept_postures.append(g)
+
+        return sorted(kept_breaths + kept_postures, key=lambda g: (g.start, g.end))
 
     def _merge_emotion_overrides(
         self,

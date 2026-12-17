@@ -64,6 +64,53 @@ function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+interface LaneLayout {
+  laneById: Map<string, number>;
+  laneCount: number;
+}
+
+/** 贪心区间装箱排版：根据当前缩放下的视觉像素起止自动分配非重叠泳道。 */
+function packLanes<T extends { id: string }>(
+  items: T[],
+  getRangePx: (item: T) => { left: number; right: number },
+  gapPx = 6,
+): LaneLayout {
+  const laneById = new Map<string, number>();
+  if (items.length === 0) {
+    return { laneById, laneCount: 1 };
+  }
+  const decorated = items
+    .map((item) => ({ item, ...getRangePx(item) }))
+    .sort((a, b) => a.left - b.left || a.right - b.right);
+
+  const laneEnds: number[] = [];
+  for (const entry of decorated) {
+    let assigned = -1;
+    for (let lane = 0; lane < laneEnds.length; lane++) {
+      if (entry.left >= laneEnds[lane] + gapPx) {
+        assigned = lane;
+        laneEnds[lane] = entry.right;
+        break;
+      }
+    }
+    if (assigned === -1) {
+      assigned = laneEnds.length;
+      laneEnds.push(entry.right);
+    }
+    laneById.set(entry.item.id, assigned);
+  }
+  return { laneById, laneCount: Math.max(1, laneEnds.length) };
+}
+
+function estimateTextWidthPx(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    // 中日韩全角字符约 11px，ASCII 字符约 6.5px
+    width += ch.charCodeAt(0) > 255 ? 11 : 6.5;
+  }
+  return width;
+}
+
 export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   analysis,
   script,
@@ -478,6 +525,68 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
   const playheadX = timeToX(playback.current_time);
 
+  // 自动多泳道装箱计算（随缩放比例 pxPerSec 动态重排，彻底消除事件胶囊重叠糊团）
+  const emotionLayout = useMemo(() => {
+    const list = script?.emotions ?? [];
+    return packLanes(list, (span) => {
+      const left = timeToX(span.start);
+      const width = Math.max(46, timeToX(span.end - span.start));
+      return { left, right: left + width };
+    });
+  }, [script?.emotions, pxPerSec]);
+
+  const gestureLayout = useMemo(() => {
+    const list = script?.gestures ?? [];
+    return packLanes(list, (ev) => {
+      const left = timeToX(ev.start);
+      const label = GESTURE_LABELS[ev.intent] || ev.intent;
+      const minVisualW = Math.max(54, Math.min(110, estimateTextWidthPx(label) + 16));
+      const width = Math.max(minVisualW, timeToX(ev.end - ev.start));
+      return { left, right: left + width };
+    });
+  }, [script?.gestures, pxPerSec]);
+
+  const gazeLayout = useMemo(() => {
+    const list = script?.gaze ?? [];
+    return packLanes(list, (ev) => {
+      const left = timeToX(ev.start);
+      const label = GAZE_LABELS[ev.target] || ev.target;
+      const minVisualW = Math.max(48, Math.min(92, estimateTextWidthPx(label) + 16));
+      const width = Math.max(minVisualW, timeToX(ev.end - ev.start));
+      return { left, right: left + width };
+    });
+  }, [script?.gaze, pxPerSec]);
+
+  const exprHotkeyLayout = useMemo(() => {
+    const exprItems = (script?.expressions ?? []).map((ev) => {
+      const label = `${ev.expression.replace('.exp3.json', '')} ${ev.active ? 'ON' : 'OFF'}`;
+      const left = timeToX(ev.time);
+      const width = Math.max(66, estimateTextWidthPx(label) + 28);
+      return { id: `exp:${ev.id}`, left, right: left + width };
+    });
+    const hkItems = (script?.hotkeys ?? []).map((hk) => {
+      const label = hk.label || hk.hotkey_id;
+      const left = timeToX(hk.time);
+      const width = Math.max(62, estimateTextWidthPx(label) + 28);
+      return { id: `hk:${hk.id}`, left, right: left + width };
+    });
+    return packLanes([...exprItems, ...hkItems], (item) => ({
+      left: item.left,
+      right: item.right,
+    }));
+  }, [script?.expressions, script?.hotkeys, pxPerSec]);
+
+  const EMO_LANE_H = 32;
+  const emoTrackHeight = Math.max(48, emotionLayout.laneCount * EMO_LANE_H + 12);
+
+  const GES_LANE_H = 28;
+  const gesSubHeight = Math.max(35, gestureLayout.laneCount * GES_LANE_H + 8);
+  const gazSubHeight = Math.max(35, gazeLayout.laneCount * GES_LANE_H + 8);
+  const actionTrackHeight = gesSubHeight + gazSubHeight;
+
+  const EXPR_LANE_H = 26;
+  const exprTrackHeight = Math.max(52, exprHotkeyLayout.laneCount * EXPR_LANE_H + 12);
+
   return (
     <main className="flex flex-1 flex-col min-w-0 bg-[#090c12] overflow-hidden">
       {/* 时间轴顶部工具条 */}
@@ -640,19 +749,34 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <div className="flex h-[42px] items-center gap-1.5 px-3 border-b border-studio-border font-medium text-slate-200">
               <Type className="h-3.5 w-3.5 text-slate-400" /> 对齐台本 / 歌词
             </div>
-            <div className="flex h-[48px] items-center gap-1.5 px-3 border-b border-studio-border font-medium text-emerald-300">
-              <Heart className="h-3.5 w-3.5" /> 情绪区间轨
+            <div
+              className="flex items-center gap-1.5 px-3 border-b border-studio-border font-medium text-emerald-300"
+              style={{ height: `${emoTrackHeight}px` }}
+            >
+              <Heart className="h-3.5 w-3.5 shrink-0" /> 情绪区间轨
             </div>
-            <div className="flex h-[70px] flex-col justify-center px-3 border-b border-studio-border">
-              <div className="flex items-center gap-1.5 font-medium text-violet-300">
-                <Activity className="h-3.5 w-3.5" /> 动作意图
+            <div
+              className="flex flex-col border-b border-studio-border"
+              style={{ height: `${actionTrackHeight}px` }}
+            >
+              <div
+                className="flex items-center gap-1.5 px-3 font-medium text-violet-300 border-b border-studio-border/50"
+                style={{ height: `${gesSubHeight}px` }}
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0" /> 动作意图
               </div>
-              <div className="mt-2 flex items-center gap-1.5 font-medium text-cyan-300">
-                <Eye className="h-3.5 w-3.5" /> 视线焦点
+              <div
+                className="flex items-center gap-1.5 px-3 font-medium text-cyan-300"
+                style={{ height: `${gazSubHeight}px` }}
+              >
+                <Eye className="h-3.5 w-3.5 shrink-0" /> 视线焦点
               </div>
             </div>
-            <div className="flex h-[52px] items-center gap-1.5 px-3 border-b border-studio-border font-medium text-amber-300">
-              <Smile className="h-3.5 w-3.5" /> VTS 表情 / 热键
+            <div
+              className="flex items-center gap-1.5 px-3 border-b border-studio-border font-medium text-amber-300"
+              style={{ height: `${exprTrackHeight}px` }}
+            >
+              <Smile className="h-3.5 w-3.5 shrink-0" /> VTS 表情 / 热键
             </div>
             <div className="flex flex-1 flex-col justify-between p-2.5 bg-[#0a0e16]">
               <div className="font-medium text-slate-200">60fps 参数曲线</div>
@@ -728,17 +852,22 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 })}
               </div>
 
-              {/* 轨道 3：情绪区间轨（可选中、可拖动整体移动、可拖拽左右边缘缩放） */}
-              <div className="relative h-[48px] border-b border-studio-border bg-[#0b1018]">
+              {/* 轨道 3：情绪区间轨（自动多泳道排版，可选中、拖动整体移动、拖拽边缘缩放） */}
+              <div
+                className="relative border-b border-studio-border bg-[#0b1018]"
+                style={{ height: `${emoTrackHeight}px` }}
+              >
                 {script?.emotions.map((span) => {
                   const left = timeToX(span.start);
-                  const width = Math.max(26, timeToX(span.end - span.start));
+                  const width = Math.max(46, timeToX(span.end - span.start));
+                  const lane = emotionLayout.laneById.get(span.id) ?? 0;
+                  const top = 6 + lane * EMO_LANE_H;
                   const meta = EMOTION_META[span.emotion] ?? EMOTION_META.neutral;
                   const isSel = selectedItem?.kind === 'emotion' && selectedItem.id === span.id;
                   return (
                     <div
                       key={span.id}
-                      style={{ left: `${left}px`, width: `${width}px` }}
+                      style={{ left: `${left}px`, width: `${width}px`, top: `${top}px`, height: '26px' }}
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         onSelectItem({ kind: 'emotion', id: span.id });
@@ -751,8 +880,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                           origEnd: span.end,
                         };
                       }}
-                      className={`group absolute top-1.5 bottom-1.5 flex cursor-grab items-center justify-between overflow-hidden rounded-md border px-2 text-[11px] select-none transition active:cursor-grabbing ${meta.bg} ${meta.border} ${meta.text} ${
-                        isSel ? 'ring-2 ring-white/80 z-20' : 'z-10 hover:brightness-110'
+                      className={`group absolute flex cursor-grab items-center justify-between overflow-hidden rounded-md border px-2 text-[11px] select-none transition active:cursor-grabbing ${meta.bg} ${meta.border} ${meta.text} ${
+                        isSel ? 'ring-2 ring-white/85 z-30' : 'z-10 hover:z-20 hover:brightness-115'
                       }`}
                     >
                       <div
@@ -793,17 +922,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 })}
               </div>
 
-              {/* 轨道 4：动作意图（上半） + 视线焦点（下半） */}
-              <div className="relative h-[70px] border-b border-studio-border bg-[#0c111a]">
-                <div className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-studio-border/50" />
+              {/* 轨道 4：动作意图（上半） + 视线焦点（下半），自动多泳道排版不重叠 */}
+              <div
+                className="relative border-b border-studio-border bg-[#0c111a]"
+                style={{ height: `${actionTrackHeight}px` }}
+              >
+                <div
+                  className="pointer-events-none absolute inset-x-0 border-t border-studio-border/50"
+                  style={{ top: `${gesSubHeight}px` }}
+                />
                 {script?.gestures.map((ev) => {
                   const left = timeToX(ev.start);
-                  const width = Math.max(24, timeToX(ev.end - ev.start));
+                  const label = GESTURE_LABELS[ev.intent] || ev.intent;
+                  const minVisualW = Math.max(54, Math.min(110, estimateTextWidthPx(label) + 16));
+                  const width = Math.max(minVisualW, timeToX(ev.end - ev.start));
+                  const lane = gestureLayout.laneById.get(ev.id) ?? 0;
+                  const top = 4 + lane * GES_LANE_H;
                   const isSel = selectedItem?.kind === 'gesture' && selectedItem.id === ev.id;
                   return (
                     <div
                       key={ev.id}
-                      style={{ left: `${left}px`, width: `${width}px` }}
+                      style={{ left: `${left}px`, width: `${width}px`, top: `${top}px`, height: '24px' }}
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         onSelectItem({ kind: 'gesture', id: ev.id });
@@ -816,11 +955,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                           origEnd: ev.end,
                         };
                       }}
-                      className={`absolute top-1 h-[27px] flex cursor-grab items-center rounded border border-violet-400/55 bg-violet-500/25 px-1.5 text-[10px] text-violet-100 select-none ${
-                        isSel ? 'ring-2 ring-white/80 z-20' : 'z-10'
+                      className={`absolute flex cursor-grab items-center rounded border border-violet-400/55 bg-violet-500/25 px-1.5 text-[10px] text-violet-100 select-none ${
+                        isSel ? 'ring-2 ring-white/85 z-30' : 'z-10 hover:z-20 hover:brightness-115'
                       }`}
                     >
-                      <span className="truncate">{GESTURE_LABELS[ev.intent] || ev.intent}</span>
+                      <span className="truncate">{label}</span>
                       <div
                         onMouseDown={(e) => {
                           e.stopPropagation();
@@ -842,12 +981,16 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
                 {script?.gaze.map((ev) => {
                   const left = timeToX(ev.start);
-                  const width = Math.max(24, timeToX(ev.end - ev.start));
+                  const label = GAZE_LABELS[ev.target] || ev.target;
+                  const minVisualW = Math.max(48, Math.min(92, estimateTextWidthPx(label) + 16));
+                  const width = Math.max(minVisualW, timeToX(ev.end - ev.start));
+                  const lane = gazeLayout.laneById.get(ev.id) ?? 0;
+                  const top = gesSubHeight + 4 + lane * GES_LANE_H;
                   const isSel = selectedItem?.kind === 'gaze' && selectedItem.id === ev.id;
                   return (
                     <div
                       key={ev.id}
-                      style={{ left: `${left}px`, width: `${width}px` }}
+                      style={{ left: `${left}px`, width: `${width}px`, top: `${top}px`, height: '24px' }}
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         onSelectItem({ kind: 'gaze', id: ev.id });
@@ -860,11 +1003,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                           origEnd: ev.end,
                         };
                       }}
-                      className={`absolute bottom-1 h-[27px] flex cursor-grab items-center rounded border border-cyan-400/50 bg-cyan-500/20 px-1.5 text-[10px] text-cyan-100 select-none ${
-                        isSel ? 'ring-2 ring-white/80 z-20' : 'z-10'
+                      className={`absolute flex cursor-grab items-center rounded border border-cyan-400/50 bg-cyan-500/20 px-1.5 text-[10px] text-cyan-100 select-none ${
+                        isSel ? 'ring-2 ring-white/85 z-30' : 'z-10 hover:z-20 hover:brightness-115'
                       }`}
                     >
-                      <span className="truncate">{GAZE_LABELS[ev.target] || ev.target}</span>
+                      <span className="truncate">{label}</span>
                       <div
                         onMouseDown={(e) => {
                           e.stopPropagation();
@@ -885,15 +1028,20 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 })}
               </div>
 
-              {/* 轨道 5：VTS `.exp3.json` 表情与热键事件轨 */}
-              <div className="relative h-[52px] border-b border-studio-border bg-[#0b1018]">
+              {/* 轨道 5：VTS `.exp3.json` 表情与热键事件轨（多泳道错开排版，逐个清晰可点） */}
+              <div
+                className="relative border-b border-studio-border bg-[#0b1018]"
+                style={{ height: `${exprTrackHeight}px` }}
+              >
                 {script?.expressions.map((ev) => {
                   const left = timeToX(ev.time);
+                  const lane = exprHotkeyLayout.laneById.get(`exp:${ev.id}`) ?? 0;
+                  const top = 6 + lane * EXPR_LANE_H;
                   const isSel = selectedItem?.kind === 'expression' && selectedItem.id === ev.id;
                   return (
                     <div
                       key={ev.id}
-                      style={{ left: `${left}px` }}
+                      style={{ left: `${left}px`, top: `${top}px`, height: '21px' }}
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         onSelectItem({ kind: 'expression', id: ev.id });
@@ -904,11 +1052,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                           origTime: ev.time,
                         };
                       }}
-                      className={`absolute top-1.5 flex cursor-grab items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] select-none whitespace-nowrap ${
+                      className={`absolute flex cursor-grab items-center gap-1 rounded-full border px-2 text-[10px] select-none whitespace-nowrap ${
                         ev.active
                           ? 'border-amber-400/70 bg-amber-400/20 text-amber-100'
-                          : 'border-slate-500/60 bg-slate-700/40 text-slate-300'
-                      } ${isSel ? 'ring-2 ring-white z-20' : 'z-10'}`}
+                          : 'border-slate-500/60 bg-slate-700/50 text-slate-300'
+                      } ${isSel ? 'ring-2 ring-white z-30' : 'z-10 hover:z-20 hover:brightness-115'}`}
                       title={`${ev.expression} (${ev.active ? '开启' : '关闭'} · Fade ${ev.fade_time}s)`}
                     >
                       <Smile className="h-2.5 w-2.5 shrink-0" />
@@ -921,11 +1069,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
                 {script?.hotkeys.map((hk) => {
                   const left = timeToX(hk.time);
+                  const lane = exprHotkeyLayout.laneById.get(`hk:${hk.id}`) ?? 0;
+                  const top = 6 + lane * EXPR_LANE_H;
                   const isSel = selectedItem?.kind === 'hotkey' && selectedItem.id === hk.id;
                   return (
                     <div
                       key={hk.id}
-                      style={{ left: `${left}px` }}
+                      style={{ left: `${left}px`, top: `${top}px`, height: '21px' }}
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         onSelectItem({ kind: 'hotkey', id: hk.id });
@@ -936,8 +1086,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                           origTime: hk.time,
                         };
                       }}
-                      className={`absolute bottom-1 flex cursor-grab items-center gap-1 rounded-full border border-fuchsia-400/70 bg-fuchsia-500/25 px-2 py-0.5 text-[10px] text-fuchsia-100 select-none whitespace-nowrap ${
-                        isSel ? 'ring-2 ring-white z-20' : 'z-10'
+                      className={`absolute flex cursor-grab items-center gap-1 rounded-full border border-fuchsia-400/70 bg-fuchsia-500/25 px-2 text-[10px] text-fuchsia-100 select-none whitespace-nowrap ${
+                        isSel ? 'ring-2 ring-white z-30' : 'z-10 hover:z-20 hover:brightness-115'
                       }`}
                     >
                       <Zap className="h-2.5 w-2.5 shrink-0" />

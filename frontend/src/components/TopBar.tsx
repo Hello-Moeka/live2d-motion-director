@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Circle,
   Cpu,
+  Download,
   FolderPlus,
   Pause,
   Play,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   Volume1,
   Volume2,
   VolumeX,
@@ -46,6 +48,8 @@ interface TopBarProps {
   muted: boolean;
   onChangeVolume: (volume: number) => void;
   onToggleMute: () => void;
+  onExportBundle: () => Promise<void>;
+  onImportBundle: (file: File) => Promise<void>;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -70,11 +74,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   muted,
   onChangeVolume,
   onToggleMute,
+  onExportBundle,
+  onImportBundle,
 }) => {
   const [showNewModal, setShowNewModal] = useState(false);
   const [newName, setNewName] = useState('');
   const [newMode, setNewMode] = useState<AudioMode>('speech');
   const [creating, setCreating] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -311,8 +318,40 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         </div>
 
-        {/* 右侧：VTS 连接胶囊与 LLM 设置入口 */}
-        <div className="flex items-center gap-2">
+        {/* 右侧：配置包导入/导出、LLM 设置与 VTS 连接胶囊 */}
+        <div className="flex items-center gap-1.5">
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                void onImportBundle(file);
+                e.target.value = '';
+              }
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => void onExportBundle()}
+            className="flex h-8 items-center gap-1 rounded-md border border-studio-border bg-studio-elevated px-2 text-[11px] text-slate-300 hover:border-sky-400/50 hover:text-sky-200 transition"
+            title="导出整体配置包 JSON（含系统参数、全部模型校准与自定义全局预设，不含 API 密钥）"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">导出配置</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => importInputRef.current?.click()}
+            className="flex h-8 items-center gap-1 rounded-md border border-studio-border bg-studio-elevated px-2 text-[11px] text-slate-300 hover:border-emerald-400/50 hover:text-emerald-200 transition"
+            title="导入配置包 JSON 一键恢复校准档案与自定义全局预设"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">导入配置</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenLlmModal}

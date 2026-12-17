@@ -13,13 +13,16 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import logging
 import math
 import random
 import re
+import secrets
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 import soundfile as sf
@@ -29,7 +32,9 @@ from live2d_director.api.models import (
     CalibrationParameterMeta,
     CalibrationPreviewResponse,
     CalibrationStateResponse,
+    ConfigBundleImportResponse,
     ConfigUpdateRequest,
+    CreateCustomPresetRequest,
     HealthResponse,
     LLMTestRequest,
     LLMTestResponse,
@@ -52,6 +57,8 @@ from live2d_director.schemas import (
     AudioAnalysisResult,
     AudioMode,
     BeatGrid,
+    ConfigBundle,
+    CustomGlobalPreset,
     EmotionLabel,
     EmotionSpan,
     ExpressionEvent,
@@ -162,6 +169,7 @@ def _build_style_controls(**kwargs: Any) -> StyleControls:
 
 
 _PRESET_UI_META: dict[str, tuple[str, str]] = {
+    "user_tuned_singing": ("实测精调 · 从容推荐", "#22d3ee"),
     "natural_cover_singing": ("克制真人 · 留白坐唱", "#2dd4bf"),
     "idol_fresh_singing": ("轻盈俏皮 · 灵动点拍", "#38bdf8"),
     "energetic_singing": ("舞台活力 · 多语汇切换", "#f472b6"),
@@ -170,6 +178,8 @@ _PRESET_UI_META: dict[str, tuple[str, str]] = {
     "natural_speech": ("真实交流 · 去人机感", "#34d399"),
     "passionate_speech": ("强重音 · 饱满肢体张力", "#fb923c"),
 }
+
+logger = logging.getLogger(__name__)
 
 _CALIBRATION_PARAM_CATALOG: tuple[CalibrationParameterMeta, ...] = (
     # 口型
@@ -397,6 +407,23 @@ def build_style_presets() -> list[StylePresetInfo]:
                         ("唱歌多模态律动" if rec_mode == AudioMode.SINGING else "演说自然交流", "#38bdf8"),
                     )
                     randomness = float(getattr(mp, "randomness", 0.5))
+                    raw_defaults = getattr(mp, "default_controls", None)
+                    ctrl_kwargs: dict[str, Any] = {
+                        "preset": preset_id,
+                        "amplitude": 1.0,
+                        "energy": 0.7,
+                        "groove": 0.7,
+                        "blink_rate": 1.0,
+                        "gaze_activity": 0.7,
+                        "lipsync_gain": 1.0,
+                        "smoothing": 0.5,
+                        "randomness": max(0.0, min(1.0, randomness)),
+                        "seed": 42,
+                    }
+                    if isinstance(raw_defaults, dict):
+                        for k, v in raw_defaults.items():
+                            if k in ctrl_kwargs and v is not None:
+                                ctrl_kwargs[k] = float(v)
                     result.append(
                         StylePresetInfo(
                             id=preset_id,
@@ -405,18 +432,9 @@ def build_style_presets() -> list[StylePresetInfo]:
                             description=description,
                             recommended_mode=rec_mode,
                             accent_color=accent,
-                            style=_build_style_controls(
-                                preset=preset_id,
-                                amplitude=1.0,
-                                energy=0.7,
-                                groove=0.7,
-                                blink_rate=1.0,
-                                gaze_activity=0.7,
-                                lipsync_gain=1.0,
-                                smoothing=0.5,
-                                randomness=max(0.0, min(1.0, randomness)),
-                                seed=42,
-                            ),
+                            style=_build_style_controls(**ctrl_kwargs),
+                            is_custom=False,
+                            base_preset=preset_id,
                         )
                     )
                 return result
@@ -697,6 +715,108 @@ class DirectorRuntime:
                 await self.hub.broadcast("vts_status", self._vts_status.model_dump(mode="json"))
 
         return self.get_public_config()
+
+    def _custom_preset_to_info(self, item: CustomGlobalPreset) -> StylePresetInfo:
+        rec_mode = AudioMode.SINGING if item.recommended_mode == "singing" else AudioMode.SPEECH
+        return StylePresetInfo(
+            id=item.id,
+            name=item.name,
+            subtitle="自定义全局预设",
+            description=item.description or f"基于 {item.base_preset} 保存的自定义全局参数",
+            recommended_mode=rec_mode,
+            accent_color="#f59e0b",
+            style=item.style.model_copy(update={"preset": item.base_preset}),
+            is_custom=True,
+            base_preset=item.base_preset,
+            director_instruction=item.director_instruction,
+        )
+
+    def list_all_presets(self) -> list[StylePresetInfo]:
+        """返回内置全部预设 + 用户自定义全局预设。"""
+        builtins = build_style_presets()
+        customs = [self._custom_preset_to_info(p) for p in self.store.list_custom_presets()]
+        return [*builtins, *customs]
+
+    def create_custom_preset(self, req: CreateCustomPresetRequest) -> StylePresetInfo:
+        preset_id = f"custom_{uuid4().hex[:8]}"
+        preset = CustomGlobalPreset(
+            id=preset_id,
+            name=req.name.strip(),
+            description=req.description.strip(),
+            recommended_mode=req.recommended_mode,
+            base_preset=req.base_preset.strip(),
+            style=req.style.model_copy(update={"preset": req.base_preset.strip()}),
+            director_instruction=req.director_instruction.strip(),
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        saved = self.store.save_custom_preset(preset)
+        return self._custom_preset_to_info(saved)
+
+    def delete_custom_preset(self, preset_id: str) -> bool:
+        return self.store.delete_custom_preset(preset_id)
+
+    def export_config_bundle(self) -> ConfigBundle:
+        """导出完整配置包（含脱敏 app_config，绝不导出明文 API Key）。"""
+        safe_app_cfg = {
+            "vts_ws_url": self.settings.vts_ws_url,
+            "vts_default_mode": self.settings.vts_default_mode.value,
+            "audio_offset_ms": self.settings.audio_offset_ms,
+            "countdown_seconds": self.settings.countdown_seconds,
+            "llm_enabled": self.settings.llm_enabled,
+            "llm_base_url": self.settings.llm_base_url,
+            "llm_model": self.settings.llm_model,
+            "llm_timeout_sec": self.settings.llm_timeout_sec,
+            "llm_temperature": self.settings.llm_temperature,
+        }
+        return ConfigBundle(
+            version="1.0",
+            exported_at=datetime.now(UTC).isoformat(),
+            app_config=safe_app_cfg,
+            vts_calibrations=self.store.load_all_calibrations(),
+            custom_presets=self.store.list_custom_presets(),
+        )
+
+    async def import_config_bundle(self, bundle: ConfigBundle) -> ConfigBundleImportResponse:
+        """导入配置包：合并非密钥应用配置、多模型校准档案与自定义全局预设，并热刷新 VTS。"""
+        app_cfg = bundle.app_config or {}
+        update_payload: dict[str, Any] = {}
+        allowed_map = (
+            "vts_ws_url",
+            "vts_default_mode",
+            "audio_offset_ms",
+            "countdown_seconds",
+            "llm_enabled",
+            "llm_base_url",
+            "llm_model",
+            "llm_timeout_sec",
+            "llm_temperature",
+        )
+        for key in allowed_map:
+            if key in app_cfg and app_cfg[key] is not None:
+                update_payload[key] = app_cfg[key]
+        if update_payload:
+            await self.update_config(ConfigUpdateRequest.model_validate(update_payload))
+
+        imported_cals = self.store.merge_calibrations(bundle.vts_calibrations)
+        imported_presets = self.store.merge_custom_presets(bundle.custom_presets)
+
+        # 热刷新当前 VTS 模型校准
+        active_cal = self.store.get_calibration(self._resolve_active_model_id())
+        self._active_calibration = active_cal
+        if self._vts_mapper is not None:
+            set_cal = getattr(self._vts_mapper, "set_calibration", None)
+            if callable(set_cal):
+                set_cal(active_cal)
+        if self._vts_status.connected and self._playback.state not in ("playing", "countdown"):
+            await self._inject_motion_frame(self._last_sent_frame or MotionFrame.neutral())
+
+        return ConfigBundleImportResponse(
+            imported_calibrations=imported_cals,
+            imported_presets=imported_presets,
+            config=self.get_public_config(),
+            calibration=self.get_vts_calibration(),
+            presets=self.list_all_presets(),
+        )
 
     async def test_llm_connection(self, req: LLMTestRequest | None = None) -> LLMTestResponse:
         """测试 OpenAI 兼容 LLM 连通性与响应延迟（不泄露明文密钥）。"""
@@ -1342,35 +1462,104 @@ class DirectorRuntime:
             )
         return items
 
-    async def trigger_expression(self, expression_file: str, active: bool = True, fade_time: float = 0.25) -> bool:
-        """向 VTS 触发 `.exp3.json` 表情切换。"""
+    def _resolve_expression_file(self, expression_name: str) -> str | None:
+        """将展示名或省略 `.exp3.json` 的表情名解析为当前 VTS 模型真实存在的 `file`。"""
+        raw = expression_name.strip()
+        if not raw:
+            return None
+        available = self._vts_capabilities.expressions
+        if not available:
+            return raw
+        raw_lower = raw.lower()
+        with_ext = raw_lower if raw_lower.endswith(".exp3.json") else f"{raw_lower}.exp3.json"
+        for expr in available:
+            f_lower = expr.file.lower()
+            n_lower = expr.name.lower()
+            stem_lower = f_lower[:-10] if f_lower.endswith(".exp3.json") else f_lower
+            if raw_lower in (f_lower, n_lower, stem_lower) or with_ext == f_lower:
+                return expr.file
+        return None
+
+    async def trigger_expression(
+        self,
+        expression_file: str,
+        active: bool = True,
+        fade_time: float = 0.25,
+        *,
+        from_playback: bool = False,
+    ) -> bool:
+        """向 VTS 安全触发 `.exp3.json` 表情切换（自动解析、保护锁拦截与异常容错防 651 崩溃）。"""
         if not self._vts_status.connected or self._vts_client is None:
             return False
+
+        resolved = self._resolve_expression_file(expression_file)
+        if resolved is None:
+            logger.warning(
+                "跳过不存在于当前 VTS 模型的表情触发: %r（避免 VTS error 651）",
+                expression_file,
+            )
+            return False
+
+        if from_playback:
+            protected = {p.lower() for p in self._active_calibration.protected_expressions}
+            if resolved.lower() in protected or expression_file.strip().lower() in protected:
+                logger.info("表情 %r 处于换装/常驻保护锁中，播放循环已跳过触发", resolved)
+                return False
+
         fn = getattr(self._vts_client, "activate_expression", None) or getattr(
             self._vts_client, "set_expression_state", None
         )
-        if callable(fn):
-            res = fn(expression_file=expression_file, active=active, fade_time=fade_time)
+        if not callable(fn):
+            return False
+        try:
+            res = fn(expression_file=resolved, active=active, fade_time=fade_time)
             if inspect.isawaitable(res):
                 await res
             if active:
-                self._active_expressions.add(expression_file)
+                self._active_expressions.add(resolved)
             else:
-                self._active_expressions.discard(expression_file)
+                self._active_expressions.discard(resolved)
             return True
-        return False
+        except Exception as exc:
+            logger.warning("VTS 表情触发失败（已容错忽略，不中断播放）[%s]: %s", resolved, exc)
+            return False
 
-    async def trigger_hotkey(self, hotkey_id: str) -> bool:
-        """向 VTS 触发模型热键。"""
+    async def trigger_hotkey(
+        self,
+        hotkey_id: str,
+        *,
+        from_playback: bool = False,
+    ) -> bool:
+        """向 VTS 安全触发模型热键（含保护锁拦截与异常容错）。"""
         if not self._vts_status.connected or self._vts_client is None:
             return False
+
+        target_id = hotkey_id.strip()
+        if not target_id:
+            return False
+
+        available_hks = self._vts_capabilities.hotkeys
+        if available_hks and not any(hk.hotkey_id == target_id for hk in available_hks):
+            logger.warning("跳过不存在于当前 VTS 模型的热键触发: %r", target_id)
+            return False
+
+        if from_playback:
+            protected_hks = {h.lower() for h in self._active_calibration.protected_hotkeys}
+            if target_id.lower() in protected_hks:
+                logger.info("热键 %r 处于换装/配饰保护锁中，播放循环已跳过触发", target_id)
+                return False
+
         fn = getattr(self._vts_client, "trigger_hotkey", None)
-        if callable(fn):
-            res = fn(hotkey_id=hotkey_id)
+        if not callable(fn):
+            return False
+        try:
+            res = fn(hotkey_id=target_id)
             if inspect.isawaitable(res):
                 await res
             return True
-        return False
+        except Exception as exc:
+            logger.warning("VTS 热键触发失败（已容错忽略，不中断播放）[%s]: %s", target_id, exc)
+            return False
 
     async def send_test_pulse(
         self,
@@ -1960,21 +2149,46 @@ class DirectorRuntime:
             resolved_instruction = str(getattr(meta, "director_instruction", "") or "").strip()
 
         existing_script = self.store.load_script(project_id)
-        preset_map = {p.id: p.style for p in build_style_presets()}
+        all_presets = self.list_all_presets()
+        preset_map = {p.id: p for p in all_presets}
+        project_seed = getattr(meta, "default_seed", None)
+        if project_seed is None:
+            project_seed = secrets.randbelow(899999) + 100000
+            self.store.update_project_meta(project_id, default_seed=project_seed)
+
         if preset and preset in preset_map:
-            style = preset_map[preset].model_copy(deep=True)
+            chosen = preset_map[preset]
+            seed_to_use = existing_script.style.seed if existing_script is not None else project_seed
+            style = chosen.style.model_copy(
+                update={
+                    "preset": chosen.base_preset or chosen.style.preset,
+                    "seed": seed_to_use,
+                }
+            )
+            if not resolved_instruction and chosen.director_instruction:
+                resolved_instruction = chosen.director_instruction
         elif existing_script is not None:
             style = existing_script.style.model_copy(deep=True)
         else:
-            default_preset = (
-                "natural_cover_singing"
-                if (analysis.mode == AudioMode.SINGING and "natural_cover_singing" in preset_map)
-                else ("energetic_singing" if analysis.mode == AudioMode.SINGING else "natural_speech")
-            )
-            style = preset_map[default_preset].model_copy(deep=True)
+            if analysis.mode == AudioMode.SINGING:
+                default_preset = (
+                    "user_tuned_singing"
+                    if "user_tuned_singing" in preset_map
+                    else (
+                        "natural_cover_singing"
+                        if "natural_cover_singing" in preset_map
+                        else "energetic_singing"
+                    )
+                )
+            else:
+                default_preset = "natural_speech"
+            style = preset_map[default_preset].style.model_copy(update={"seed": project_seed})
 
         t0 = time.perf_counter()
         fallback_reason: str | None = None
+
+        protected_exprs = set(self._active_calibration.protected_expressions)
+        protected_hks = set(self._active_calibration.protected_hotkeys)
 
         DirectorService = _try_import_attr("live2d_director.director.service", "DirectorService")
         if DirectorService is not None:
@@ -1984,6 +2198,8 @@ class DirectorRuntime:
                 mode=mode,
                 style=style,
                 user_instruction=resolved_instruction,
+                protected_expressions=protected_exprs,
+                protected_hotkeys=protected_hks,
             )
         else:
             if mode in ("llm", "hybrid") and not self.settings.llm_api_key:
@@ -2010,6 +2226,8 @@ class DirectorRuntime:
         mode: str,
         style: StyleControls,
         user_instruction: str = "",
+        protected_expressions: set[str] | None = None,
+        protected_hotkeys: set[str] | None = None,
     ) -> tuple[PerformanceScript, str | None]:
         sig = inspect.signature(service_cls.__init__)
         init_kwargs: dict[str, Any] = {}
@@ -2029,6 +2247,10 @@ class DirectorRuntime:
             }
             if "user_instruction" in gm_sig.parameters or has_var_kw:
                 gm_kwargs["user_instruction"] = user_instruction
+            if "protected_expressions" in gm_sig.parameters or has_var_kw:
+                gm_kwargs["protected_expressions"] = protected_expressions or set()
+            if "protected_hotkeys" in gm_sig.parameters or has_var_kw:
+                gm_kwargs["protected_hotkeys"] = protected_hotkeys or set()
             res = gen_meta_fn(analysis, **gm_kwargs)
             if inspect.isawaitable(res):
                 res = await res
@@ -2059,6 +2281,10 @@ class DirectorRuntime:
             kwargs["style"] = style
         if "user_instruction" in g_sig.parameters:
             kwargs["user_instruction"] = user_instruction
+        if "protected_expressions" in g_sig.parameters:
+            kwargs["protected_expressions"] = protected_expressions or set()
+        if "protected_hotkeys" in g_sig.parameters:
+            kwargs["protected_hotkeys"] = protected_hotkeys or set()
 
         result = gen_fn(**kwargs)
         if inspect.isawaitable(result):
@@ -2766,15 +2992,20 @@ class DirectorRuntime:
                         alpha = u * u * (3.0 - 2.0 * u)
                         frame = blend_fn(entry_frame, frame, alpha, time_sec=sampled_t)
                     await self._inject_motion_frame(frame)
-                    # 准时触发离散表情与热键事件
+                    # 准时触发离散表情与热键事件（内置保护锁拦截与异常容错，绝不中断 60fps 播放循环）
                     for ev in track.expression_events:
                         if ev.id not in self._triggered_expr_ids and ev.time <= sampled_t:
                             self._triggered_expr_ids.add(ev.id)
-                            await self.trigger_expression(ev.expression, active=ev.active, fade_time=ev.fade_time)
+                            await self.trigger_expression(
+                                ev.expression,
+                                active=ev.active,
+                                fade_time=ev.fade_time,
+                                from_playback=True,
+                            )
                     for hk in track.hotkey_events:
                         if hk.id not in self._triggered_hotkey_ids and hk.time <= sampled_t:
                             self._triggered_hotkey_ids.add(hk.id)
-                            await self.trigger_hotkey(hk.hotkey_id)
+                            await self.trigger_hotkey(hk.hotkey_id, from_playback=True)
 
                 if now - last_broadcast >= broadcast_interval:
                     await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))

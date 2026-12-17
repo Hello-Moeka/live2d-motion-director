@@ -550,3 +550,54 @@ async def test_realtime_volume_control_and_audio_gain_scaling(tmp_path: Path) ->
     assert engine.status.volume == pytest.approx(0.0)
 
 
+# ---------------------------------------------------------------------------
+# 9. 表情/热键回调异常防崩溃加固测试 (#99)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_callback_exceptions_do_not_crash_60fps_playback_loop() -> None:
+    """验证 expression_callback / hotkey_callback 抛错（如 VTS 651）绝不中断 60fps 播放循环。"""
+    track = _make_linear_track(
+        duration=0.30,
+        fps=60,
+        expression_events=[
+            ExpressionEvent(time=0.05, expression="missing_651.exp3.json", active=True),
+            ExpressionEvent(time=0.20, expression="missing_651.exp3.json", active=False),
+        ],
+        hotkey_events=[
+            HotkeyEvent(time=0.10, hotkey_id="hk_missing_652"),
+        ],
+    )
+
+    frames_received: list[MotionFrame] = []
+    expr_attempts = 0
+    hk_attempts = 0
+
+    async def _failing_expr(_ev: ExpressionEvent) -> None:
+        nonlocal expr_attempts
+        expr_attempts += 1
+        raise RuntimeError("VTSAPIError(651): Expression file not found")
+
+    async def _failing_hk(_hk: HotkeyEvent) -> None:
+        nonlocal hk_attempts
+        hk_attempts += 1
+        raise RuntimeError("VTSAPIError(652): Hotkey not found")
+
+    engine = SyncPlaybackEngine(
+        frame_callback=lambda f: frames_received.append(f),
+        expression_callback=_failing_expr,
+        hotkey_callback=_failing_hk,
+        ease_in_duration_sec=0.0,
+        ease_out_duration_sec=0.0,
+    )
+    engine.load(track)
+    status = await engine.play(smooth_reset_on_finish=False, wait=True)
+
+    assert status.state == PlaybackState.IDLE
+    assert expr_attempts == 2
+    assert hk_attempts == 1
+    assert len(frames_received) >= 15
+
+
+

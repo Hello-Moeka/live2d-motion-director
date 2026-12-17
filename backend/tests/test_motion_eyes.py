@@ -214,7 +214,7 @@ class TestEyeEngine:
         assert 0.10 < float(np.mean(out_neutral.eye_left_y[40:80])) < 0.30
 
     def test_eye_open_ceiling_prevents_wide_eyed_glare(self) -> None:
-        """所有 7 套预设在正常与惊讶状态下睁眼上限均严格 <= 0.90 防瞪眼，酷飒预设眼神更慵懒克制。"""
+        """所有 8 套预设在正常与惊讶状态下睁眼上限均严格 <= 0.90 防瞪眼，酷飒预设眼神更慵懒克制。"""
         duration = 8.0
         n = int(duration * 60)
         zeros = np.zeros(n, dtype=np.float64)

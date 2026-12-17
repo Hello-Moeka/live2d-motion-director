@@ -229,14 +229,24 @@ class TestMotionSynthesizer:
         # 1. 唱歌模式身体钟摆律动显著强于演说模式
         assert float(np.std(sing_bz)) > float(np.std(speech_bz)) * 1.45
 
-        # 2. 唱歌模式：副歌（4-8s）律动幅度显著大于主歌（0.5-3.8s）
-        verse_amp = float(np.std(sing_bz[30:228]))
-        chorus_amp = float(np.std(sing_bz[252:470]))
-        assert chorus_amp > verse_amp * 1.25
-
-        # 3. 唱歌间奏（8.2-11.8s，无人声静音）仍保持舒适区沉浸摇摆/侧颜律动，绝不呆站
+        # 2. 唱歌模式：副歌（4-8s 与 12-16s）综合动作张力显著大于主歌（0.5-3.8s）
         sing_hx = np.array([f.head_x for f in sing_track.frames])
         sing_hz = np.array([f.head_z for f in sing_track.frames])
+        verse_energy = float(
+            np.std(sing_hx[30:228]) + np.std(sing_hy[30:228]) + np.std(sing_hz[30:228]) + np.std(sing_bz[30:228])
+        )
+        chorus_mask = np.zeros(len(sing_bz), dtype=np.bool_)
+        chorus_mask[252:470] = True
+        chorus_mask[732:940] = True
+        chorus_energy = float(
+            np.std(sing_hx[chorus_mask])
+            + np.std(sing_hy[chorus_mask])
+            + np.std(sing_hz[chorus_mask])
+            + np.std(sing_bz[chorus_mask])
+        )
+        assert chorus_energy > verse_energy * 1.15
+
+        # 3. 唱歌间奏（8.2-11.8s，无人声静音）仍保持舒适区沉浸摇摆/侧颜律动，绝不呆站
         inst_amp = float(np.std(sing_bz[492:708]))
         inst_motion = float(np.std(sing_hx[492:708]) + np.std(sing_hz[492:708]) + inst_amp)
         assert inst_amp > 0.03
@@ -252,10 +262,12 @@ class TestMotionSynthesizer:
         assert float(np.min(speech_hy[50:80])) < -0.10
 
     def test_all_presets_seed_reproducibility_and_micro_expressions(self) -> None:
-        """7 套预设（5 唱歌 + 2 演说）全部可用且睁眼不超 0.90，同 seed 完全可复现，微表情与事件透传准确。"""
+        """8 套预设（6 唱歌 + 2 演说，首位为 user_tuned_singing）全部可用且睁眼不超 0.90，同 seed 完全可复现。"""
         all_presets = list_presets()
-        assert len(all_presets) == 7
+        assert len(all_presets) == 8
+        assert all_presets[0].name == "user_tuned_singing"
         assert set(PRESETS.keys()) == {
+            "user_tuned_singing",
             "natural_cover_singing",
             "idol_fresh_singing",
             "energetic_singing",
@@ -264,8 +276,21 @@ class TestMotionSynthesizer:
             "natural_speech",
             "passionate_speech",
         }
-        assert sum(1 for p in all_presets if p.recommended_mode == "singing") == 5
+        assert sum(1 for p in all_presets if p.recommended_mode == "singing") == 6
         assert sum(1 for p in all_presets if p.recommended_mode == "speech") == 2
+
+        # 验证 user_tuned_singing 的实机精调默认滑块组合完整精确
+        tuned = PRESETS["user_tuned_singing"]
+        assert tuned.default_controls == {
+            "amplitude": 1.00,
+            "energy": 0.85,
+            "groove": 0.80,
+            "blink_rate": 1.20,
+            "gaze_activity": 1.05,
+            "lipsync_gain": 1.35,
+            "smoothing": 0.50,
+            "randomness": 0.72,
+        }
 
         analysis = _build_speech_analysis(duration=6.0)
         script = PerformanceScript(
@@ -314,7 +339,7 @@ class TestMotionSynthesizer:
         assert len(t1.hotkey_events) == 1
         assert t1.hotkey_events[0].hotkey_id == "hk_wave"
 
-        # 全部 7 套预设均可正常合成，且任意情绪下睁眼上限均严格 <= 0.90 防瞪眼
+        # 全部 8 套预设均可正常合成，且任意情绪下睁眼上限均严格 <= 0.90 防瞪眼
         surprise_script = script.model_copy(
             update={
                 "emotions": [
@@ -495,11 +520,18 @@ class TestMotionSynthesizer:
         assert float(np.max(np.abs(np.diff(sil_hx)))) < 0.025
 
     def test_singing_phrase_motifs_and_restrained_vup_amplitude(self) -> None:
-        """唱歌模式应通过乐句级状态机在多语汇间自然切换，且 energetic_singing 幅度克制在真实面捕舒适区。"""
-        duration = 32.0
+        """唱歌模式应通过 8–16 拍从容乐句状态机在多语汇间自然切换，且幅值克制在真实面捕舒适区。"""
+        duration = 48.0
         analysis = _build_singing_analysis(duration=duration, bpm=120.0)
         synth = MotionSynthesizer()
 
+        tuned_controls = PRESETS["user_tuned_singing"].default_controls
+        assert tuned_controls is not None
+        tuned_script = PerformanceScript(
+            mode=AudioMode.SINGING,
+            duration=duration,
+            style=StyleControls(preset="user_tuned_singing", seed=42, **tuned_controls),
+        )
         energetic_script = PerformanceScript(
             mode=AudioMode.SINGING,
             duration=duration,
@@ -520,20 +552,32 @@ class TestMotionSynthesizer:
         assert synth.last_diagnostics is not None
         timeline = synth.last_diagnostics.kinematics.motif_timeline
 
-        # 1. 32 秒内应调度多段乐句，覆盖 >= 3 种不同动作语汇（非单一死板正弦 8 字），且无相邻重复语汇
-        assert len(timeline) >= 8
+        # 1. 48 秒内应从容调度多段乐句，覆盖 >= 3 种不同动作语汇，无相邻重复，且非留白语汇均 >= 3.8s
+        assert 6 <= len(timeline) <= 16
         visited = {name for _, _, name in timeline}
         assert visited.issubset(set(SINGING_MOTIF_NAMES))
         assert len(visited) >= 3
         for idx in range(1, len(timeline)):
             assert timeline[idx][2] != timeline[idx - 1][2]
 
-        # stillness_pocket 留白时长严格落在 1.0–2.5s 舒适区间（末尾截断段除外）
+        # 常规语汇放宽至 8–16 拍（>= 3.8s，杜绝高频切招）；stillness_pocket 保持 1.4–2.5s 呼吸留白
         for start_s, end_s, name in timeline[:-1]:
+            dur = end_s - start_s
             if name == "stillness_pocket":
-                assert 0.95 <= (end_s - start_s) <= 2.55
+                assert 1.35 <= dur <= 2.55
+            else:
+                assert 3.75 <= dur <= 8.60
 
-        # 2. energetic_singing 幅度收敛在真实 VUP 面捕舒适区（95 分位绝不出现 >0.58 甩头）
+        # 2. user_tuned_singing 套用其精调滑块后舒展从容、防瞪眼且口型活跃清晰
+        tr_tuned = synth.synthesize(analysis, tuned_script)
+        tuned_hx = np.array([abs(f.head_x) for f in tr_tuned.frames])
+        tuned_bz = np.array([abs(f.body_z) for f in tr_tuned.frames])
+        assert float(np.percentile(tuned_hx, 95)) < 0.55
+        assert float(np.percentile(tuned_bz, 95)) < 0.50
+        assert max(f.eye_open_left for f in tr_tuned.frames) <= 0.90
+        assert max(f.eye_open_right for f in tr_tuned.frames) <= 0.90
+
+        # 3. energetic_singing 幅度收敛在真实 VUP 面捕舒适区（95 分位绝不出现 >0.55 甩头）
         hx = np.array([abs(f.head_x) for f in tr_energetic.frames])
         hz = np.array([abs(f.head_z) for f in tr_energetic.frames])
         bz = np.array([abs(f.body_z) for f in tr_energetic.frames])
@@ -541,15 +585,60 @@ class TestMotionSynthesizer:
         assert float(np.percentile(hz, 95)) < 0.50
         assert float(np.percentile(bz, 95)) < 0.50
 
-        # 3. natural_cover_singing 比 energetic_singing 更加克制柔和
+        # 4. natural_cover_singing 比 energetic_singing 更加克制柔和
         tr_cover = synth.synthesize(analysis, cover_script)
         cover_bz = np.array([f.body_z for f in tr_cover.frames])
         energetic_bz = np.array([f.body_z for f in tr_energetic.frames])
         assert float(np.std(cover_bz)) < float(np.std(energetic_bz))
 
-        # 4. cool_stage_singing 眼神更慵懒克制、微笑度低于 energetic_singing
+        # 5. cool_stage_singing 眼神更慵懒克制、微笑度低于 energetic_singing
         tr_cool = synth.synthesize(analysis, cool_script)
         assert float(np.percentile([f.eye_open_left for f in tr_cool.frames], 90)) < 0.79
         assert float(np.mean([f.mouth_smile for f in tr_cool.frames])) < float(
             np.mean([f.mouth_smile for f in tr_energetic.frames])
         ) - 0.08
+
+    def test_speech_merges_short_gaps_for_calm_head_turns(self) -> None:
+        """演说策略应合并间隔 < 0.70s 的相邻短语段，避免连续短句导致高频碎动来回转头。"""
+        fps = 60
+        duration = 6.0
+        n = int(duration * fps)
+        t = np.arange(n, dtype=np.float64) / fps
+
+        # 构造 4 段仅相隔 0.25s（< 0.70s）的短促发声段（应合并为一个连贯语段，仅 1 次主转向）
+        rms_norm = np.zeros(n, dtype=np.float64)
+        is_speech = np.zeros(n, dtype=np.bool_)
+        for start in (0.5, 1.45, 2.40, 3.35):
+            mask = (t >= start) & (t < start + 0.70)
+            rms_norm[mask] = 0.60
+            is_speech[mask] = True
+
+        analysis = AudioAnalysisResult(
+            mode=AudioMode.SPEECH,
+            duration=duration,
+            fps=fps,
+            acoustic=AcousticFrames(
+                fps=fps,
+                rms=rms_norm.tolist(),
+                rms_norm=rms_norm.tolist(),
+                is_speech=is_speech.tolist(),
+                is_breath=[False] * n,
+                f0_hz=[200.0] * n,
+                f0_norm=[0.45] * n,
+                vibrato=[0.0] * n,
+                vowel_open=(0.5 * rms_norm).tolist(),
+                vowel_spread=(0.3 * rms_norm).tolist(),
+                vowel_round=(0.2 * rms_norm).tolist(),
+            ),
+        )
+        script = PerformanceScript(
+            mode=AudioMode.SPEECH,
+            duration=duration,
+            style=StyleControls(preset="natural_speech", randomness=0.0, seed=42),
+        )
+        track = MotionSynthesizer().synthesize(analysis, script)
+        hx = np.array([f.head_x for f in track.frames])
+        # 在 0.8s–4.0s 连续说话期间，因短间隔被合并，头部水平朝向保持一致（不应来回过零碎动）
+        active_hx = hx[60:240]
+        zero_crossings = int(np.sum(np.diff(np.signbit(active_hx))))
+        assert zero_crossings <= 1

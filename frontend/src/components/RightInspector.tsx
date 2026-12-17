@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
+  BookmarkPlus,
   Crosshair,
   Dices,
   Sliders,
   Sparkles,
+  Star,
   Trash2,
   Wand2,
 } from 'lucide-react';
@@ -17,6 +19,7 @@ import {
   GESTURE_LABELS,
 } from '../constants/labels';
 import type {
+  AudioMode,
   CalibrationStateResponse,
   EmotionLabel,
   GazeTarget,
@@ -37,6 +40,14 @@ interface RightInspectorProps {
   onClearSelection: () => void;
   onUpdateScript: (next: PerformanceScript) => void;
   onStyleChange: (nextStyle: StyleControls) => void;
+  onApplyPreset: (preset: StylePresetInfo) => void;
+  onSaveCustomPreset: (payload: {
+    name: string;
+    recommended_mode: AudioMode;
+    base_preset: string;
+    style: StyleControls;
+  }) => Promise<void>;
+  onDeleteCustomPreset: (presetId: string) => Promise<void>;
   recomputing: boolean;
   lastRecomputeMs: number | null;
   vtsConnected: boolean;
@@ -156,6 +167,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onClearSelection,
   onUpdateScript,
   onStyleChange,
+  onApplyPreset,
+  onSaveCustomPreset,
+  onDeleteCustomPreset,
   recomputing,
   lastRecomputeMs,
   vtsConnected,
@@ -165,7 +179,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onResetCalibration,
 }) => {
   const [activeTab, setActiveTab] = useState<'style' | 'calibration'>('style');
+  const [showSavePreset, setShowSavePreset] = useState(false);
+  const [customPresetName, setCustomPresetName] = useState('');
+  const [customPresetMode, setCustomPresetMode] = useState<AudioMode>('singing');
+  const [savingPreset, setSavingPreset] = useState(false);
   const style = script?.style ?? null;
+  const builtinPresets = presets.filter((p) => !p.is_custom);
+  const customPresets = presets.filter((p) => p.is_custom);
 
   const renderEventEditor = () => {
     if (!script || !selectedItem) return null;
@@ -700,6 +720,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {activeTab === 'calibration' ? (
           <ModelCalibrationPanel
             calibrationState={calibrationState}
+            capabilities={capabilities}
             vtsConnected={vtsConnected}
             onUpdateCalibration={onUpdateCalibration}
             onPreviewParam={onPreviewCalibrationParam}
@@ -717,24 +738,69 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
         ) : (
           <>
-            {/* 分组表演风格预设卡片（唱歌版本 + 演说版本） */}
+            {/* 分组表演风格预设卡片（自定义全局预设 + 唱歌版本 + 演说版本） */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-slate-300">表演风格预设</span>
                 <span className="text-[10px] text-studio-muted">点击一键应用并秒级重算</span>
               </div>
 
+              {/* 自定义全局预设区 */}
+              {customPresets.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1 text-[10px] font-semibold tracking-wide text-amber-300">
+                    <Star className="h-3 w-3 fill-amber-300/60" />
+                    <span>自定义全局预设（{customPresets.length} 套）</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {customPresets.map((preset) => (
+                      <div
+                        key={preset.id}
+                        className="group relative flex items-center justify-between gap-2 overflow-hidden rounded-lg border border-amber-500/35 bg-[#16130b] p-2 hover:border-amber-400/70 transition"
+                      >
+                        <span
+                          className="absolute inset-y-0 left-0 w-0.5"
+                          style={{ backgroundColor: preset.accent_color }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onApplyPreset(preset)}
+                          title={preset.description}
+                          className="min-w-0 flex-1 pl-1 text-left"
+                        >
+                          <div className="truncate text-[11px] font-semibold text-amber-100">
+                            {preset.name}
+                          </div>
+                          <div className="truncate text-[9px] text-amber-300/70">
+                            {preset.recommended_mode === 'singing' ? '唱歌' : '演说'} · 基于{' '}
+                            {preset.base_preset || preset.style.preset}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onDeleteCustomPreset(preset.id)}
+                          className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 transition"
+                          title="删除此自定义全局预设"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {(
                 [
                   {
                     mode: 'singing' as const,
-                    items: presets.filter((p) => p.recommended_mode === 'singing'),
+                    items: builtinPresets.filter((p) => p.recommended_mode === 'singing'),
                     title: (n: number) => `唱歌版本（${n} 套可选）`,
                     badgeClass: 'text-fuchsia-300',
                   },
                   {
                     mode: 'speech' as const,
-                    items: presets.filter((p) => p.recommended_mode === 'speech'),
+                    items: builtinPresets.filter((p) => p.recommended_mode === 'speech'),
                     title: (n: number) => `演说版本（${n} 套）`,
                     badgeClass: 'text-sky-300',
                   },
@@ -754,12 +820,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                             key={preset.id}
                             type="button"
                             title={preset.description}
-                            onClick={() =>
-                              onStyleChange({
-                                ...preset.style,
-                                seed: style.seed,
-                              })
-                            }
+                            onClick={() => onApplyPreset(preset)}
                             className={`group relative overflow-hidden rounded-lg border p-2 text-left transition ${
                               active
                                 ? 'border-sky-400/80 bg-studio-elevated shadow-sm ring-1 ring-sky-400/30'
@@ -854,7 +915,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const nextSeed = Math.floor(Math.random() * 900000) + 100;
+                      const nextSeed = Math.floor(Math.random() * 900000) + 100000;
                       onStyleChange({
                         ...style,
                         seed: nextSeed,
@@ -867,6 +928,75 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <span>换一条演绎（随机种子）</span>
                   </button>
                 </div>
+              </div>
+
+              {/* 存为自定义全局预设 */}
+              <div className="border-t border-studio-border pt-3 space-y-2">
+                {!showSavePreset ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomPresetMode(script?.mode ?? 'singing');
+                      setShowSavePreset(true);
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/12 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 transition"
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5" />
+                    <span>存为自定义全局预设</span>
+                  </button>
+                ) : (
+                  <div className="rounded-lg border border-amber-500/40 bg-[#151209] p-2.5 space-y-2 text-[11px]">
+                    <div className="font-semibold text-amber-200">保存当前 8 项滑块与人设提示词为全局预设</div>
+                    <input
+                      type="text"
+                      value={customPresetName}
+                      onChange={(e) => setCustomPresetName(e.target.value)}
+                      placeholder="输入预设名（如：我的高甜翻唱专属）"
+                      className="w-full rounded border border-studio-border bg-[#090d15] px-2 py-1 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <select
+                        value={customPresetMode}
+                        onChange={(e) => setCustomPresetMode(e.target.value as AudioMode)}
+                        className="rounded border border-studio-border bg-[#090d15] px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="singing">唱歌分组</option>
+                        <option value="speech">演说分组</option>
+                      </select>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowSavePreset(false)}
+                          className="rounded border border-studio-border px-2 py-1 text-[11px] text-slate-300 hover:bg-studio-elevated"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingPreset || !customPresetName.trim()}
+                          onClick={() => {
+                            if (!customPresetName.trim()) return;
+                            setSavingPreset(true);
+                            void onSaveCustomPreset({
+                              name: customPresetName.trim(),
+                              recommended_mode: customPresetMode,
+                              base_preset: style.preset,
+                              style,
+                            })
+                              .then(() => {
+                                setCustomPresetName('');
+                                setShowSavePreset(false);
+                              })
+                              .finally(() => setSavingPreset(false));
+                          }}
+                          className="rounded bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-45"
+                        >
+                          {savingPreset ? '保存中...' : '确认保存'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </>

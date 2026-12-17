@@ -56,6 +56,9 @@ class ProjectMeta(BaseModel):
     separate_vocals: bool = Field(default=False)
     driver_mode: VTSDriverMode = Field(default=VTSDriverMode.STANDARD)
     audio_offset_ms: float = Field(default=0.0, ge=-2000.0, le=2000.0)
+    default_seed: int | None = Field(
+        default=None, ge=0, description="项目创建时自动随机生成的初始种子"
+    )
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 

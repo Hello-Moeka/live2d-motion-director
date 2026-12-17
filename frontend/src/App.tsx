@@ -11,6 +11,7 @@ import { EventSocket, api } from './services/api';
 import type {
   AudioMode,
   CalibrationStateResponse,
+  ConfigBundle,
   JobProgress,
   ModelCalibration,
   ParameterBindingCheckItem,
@@ -757,6 +758,95 @@ export const App: React.FC = () => {
     showToast('系统配置已保存', 'ok');
   };
 
+  const handleApplyPreset = useCallback(
+    (preset: StylePresetInfo) => {
+      const currentSeed = project?.script?.style.seed ?? project?.meta.default_seed ?? 42;
+      handleStyleChange({
+        ...preset.style,
+        preset: preset.base_preset || preset.style.preset,
+        seed: currentSeed,
+      });
+      if (preset.director_instruction && preset.director_instruction.trim()) {
+        handleChangeDirectorInstruction(preset.director_instruction);
+      }
+    },
+    [
+      handleChangeDirectorInstruction,
+      handleStyleChange,
+      project?.meta.default_seed,
+      project?.script?.style.seed,
+    ],
+  );
+
+  const handleSaveCustomPreset = async (payload: {
+    name: string;
+    recommended_mode: AudioMode;
+    base_preset: string;
+    style: StyleControls;
+  }) => {
+    try {
+      const created = await api.createCustomPreset({
+        ...payload,
+        director_instruction: directorInstruction,
+      });
+      setPresets((prev) => [...prev, created]);
+      showToast(`已保存自定义全局预设「${created.name}」`, 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存自定义预设失败', 'error');
+    }
+  };
+
+  const handleDeleteCustomPreset = async (presetId: string) => {
+    try {
+      await api.deleteCustomPreset(presetId);
+      setPresets((prev) => prev.filter((p) => p.id !== presetId));
+      showToast('已删除自定义全局预设', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除预设失败', 'error');
+    }
+  };
+
+  const handleExportConfigBundle = async () => {
+    try {
+      const bundle = await api.exportConfigBundle();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.download = `live2d-director-config-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast(
+        `已导出配置包（含 ${Object.keys(bundle.vts_calibrations).length} 套模型校准与 ${bundle.custom_presets.length} 套自定义预设）`,
+        'ok',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导出配置包失败', 'error');
+    }
+  };
+
+  const handleImportConfigBundle = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as ConfigBundle;
+      const res = await api.importConfigBundle(parsed);
+      setConfig(res.config);
+      setCalibrationState(res.calibration);
+      setPresets(res.presets);
+      showToast(
+        `配置包导入成功：已恢复 ${res.imported_calibrations} 套模型校准与 ${res.imported_presets} 套自定义预设`,
+        'ok',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? `导入配置包失败：${err.message}` : '导入配置包失败', 'error');
+    }
+  };
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-studio-bg text-slate-100">
       {/* 隐藏 HTML5 同步音频源 */}
@@ -792,6 +882,8 @@ export const App: React.FC = () => {
         muted={muted}
         onChangeVolume={handleChangeVolume}
         onToggleMute={handleToggleMute}
+        onExportBundle={handleExportConfigBundle}
+        onImportBundle={handleImportConfigBundle}
       />
 
       {/* 三栏主工作区 */}
@@ -854,6 +946,9 @@ export const App: React.FC = () => {
           onClearSelection={() => setSelectedItem(null)}
           onUpdateScript={handleUpdateScript}
           onStyleChange={handleStyleChange}
+          onApplyPreset={handleApplyPreset}
+          onSaveCustomPreset={handleSaveCustomPreset}
+          onDeleteCustomPreset={handleDeleteCustomPreset}
           recomputing={recomputing}
           lastRecomputeMs={lastRecomputeMs}
           vtsConnected={vtsStatus.connected}

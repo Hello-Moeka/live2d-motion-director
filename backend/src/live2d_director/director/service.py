@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Collection
 from typing import Any, Literal, Protocol
 
 from live2d_director.config import AppSettings
@@ -149,6 +150,8 @@ class DirectorService:
         style_override: StyleControls | None = None,
         user_instruction: str = "",
         llm_config: LLMDirectorConfig | None = None,
+        protected_expressions: Collection[str] | None = None,
+        protected_hotkeys: Collection[str] | None = None,
     ) -> DirectorResult:
         """按指定模式（``local`` | ``llm`` | ``hybrid``）编排表演剧本并返回详细元信息。"""
         if mode == "local":
@@ -157,6 +160,8 @@ class DirectorService:
                 analysis,
                 capabilities=capabilities,
                 style_override=style_override,
+                protected_expressions=protected_expressions,
+                protected_hotkeys=protected_hotkeys,
             )
             meta = DirectorMetadata(
                 requested_mode="local",
@@ -176,6 +181,8 @@ class DirectorService:
                 user_instruction=user_instruction,
                 config_override=llm_config,
                 requested_mode="llm",
+                protected_expressions=protected_expressions,
+                protected_hotkeys=protected_hotkeys,
             )
             self._last_metadata = result.metadata
             return result
@@ -186,6 +193,8 @@ class DirectorService:
                 analysis,
                 capabilities=capabilities,
                 style_override=style_override,
+                protected_expressions=protected_expressions,
+                protected_hotkeys=protected_hotkeys,
             )
             result = await self.llm_director.direct(
                 analysis,
@@ -195,6 +204,8 @@ class DirectorService:
                 user_instruction=user_instruction,
                 config_override=llm_config,
                 requested_mode="hybrid",
+                protected_expressions=protected_expressions,
+                protected_hotkeys=protected_hotkeys,
             )
             self._last_metadata = result.metadata
             return result
@@ -210,6 +221,8 @@ class DirectorService:
         style_override: StyleControls | None = None,
         user_instruction: str = "",
         llm_config: LLMDirectorConfig | None = None,
+        protected_expressions: Collection[str] | None = None,
+        protected_hotkeys: Collection[str] | None = None,
     ) -> PerformanceScript:
         """编排并返回严格符合 ``PerformanceScript`` 契约的表演剧本。"""
         result = await self.generate_script_with_metadata(
@@ -219,6 +232,8 @@ class DirectorService:
             style_override=style_override,
             user_instruction=user_instruction,
             llm_config=llm_config,
+            protected_expressions=protected_expressions,
+            protected_hotkeys=protected_hotkeys,
         )
         return result.script
 

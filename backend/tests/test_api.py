@@ -64,6 +64,7 @@ def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
         presets = presets_resp.json()
         preset_ids = {item["id"] for item in presets}
         expected_ids = {
+            "user_tuned_singing",
             "natural_cover_singing",
             "idol_fresh_singing",
             "energetic_singing",
@@ -75,8 +76,18 @@ def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
         assert expected_ids == preset_ids
         singing_presets = [p for p in presets if p["recommended_mode"] == "singing"]
         speech_presets = [p for p in presets if p["recommended_mode"] == "speech"]
-        assert len(singing_presets) == 5
+        assert len(singing_presets) == 6
         assert len(speech_presets) == 2
+        assert singing_presets[0]["id"] == "user_tuned_singing"
+        tuned_style = singing_presets[0]["style"]
+        assert tuned_style["amplitude"] == 1.0
+        assert tuned_style["energy"] == 0.85
+        assert tuned_style["groove"] == 0.8
+        assert tuned_style["blink_rate"] == 1.2
+        assert tuned_style["gaze_activity"] == 1.05
+        assert tuned_style["lipsync_gain"] == 1.35
+        assert tuned_style["smoothing"] == 0.5
+        assert tuned_style["randomness"] == 0.72
         for item in presets:
             assert 0.0 <= item["style"]["randomness"] <= 1.0
             assert item["description"]
@@ -730,3 +741,112 @@ def test_vts_calibration_http_routes(tmp_path: Path) -> None:
         assert r_reset.status_code == 200
         assert r_reset.json()["calibration"]["visual_center"]["gaze_x"] == 0.0
         assert r_reset.json()["calibration"]["overrides"] == {}
+
+
+def test_random_project_seed_custom_presets_and_config_bundle(tmp_path: Path) -> None:
+    """验证新建项目自动随机种子、自定义全局预设 CRUD 与整体配置包导出/导入（绝不泄露密钥）。"""
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        # 1. 新建项目自动生成随机 default_seed（非硬编码 42）
+        p1 = client.post("/api/projects", json={"name": "随机种子工程A", "mode": "singing"}).json()
+        p2 = client.post("/api/projects", json={"name": "随机种子工程B", "mode": "singing"}).json()
+        assert isinstance(p1["default_seed"], int) and 100000 <= p1["default_seed"] <= 999999
+        assert isinstance(p2["default_seed"], int) and 100000 <= p2["default_seed"] <= 999999
+        assert p1["default_seed"] != 42
+
+        # 2. 保存自定义全局预设并验证出现在 /api/presets
+        custom_resp = client.post(
+            "/api/presets/custom",
+            json={
+                "name": "我的高甜翻唱专属",
+                "description": "个人定制高甜口型与灵动眨眼",
+                "recommended_mode": "singing",
+                "base_preset": "user_tuned_singing",
+                "style": {
+                    "preset": "user_tuned_singing",
+                    "amplitude": 1.05,
+                    "energy": 0.9,
+                    "groove": 0.85,
+                    "blink_rate": 1.25,
+                    "gaze_activity": 1.0,
+                    "lipsync_gain": 1.4,
+                    "smoothing": 0.5,
+                    "randomness": 0.72,
+                    "seed": 123456,
+                },
+                "director_instruction": "温柔微笑，减少大幅度甩头",
+            },
+        )
+        assert custom_resp.status_code == 201
+        custom_id = custom_resp.json()["id"]
+        assert custom_resp.json()["is_custom"] is True
+
+        all_presets = client.get("/api/presets").json()
+        assert any(p["id"] == custom_id and p["is_custom"] is True for p in all_presets)
+
+        # 3. 写入敏感 API Key + 模型校准（含保护锁）后导出配置包：绝不泄露明文密钥
+        secret_key = "sk-bundle-never-export-99887766"
+        assert client.put(
+            "/api/config",
+            json={"llm_api_key": secret_key, "llm_model": "gpt-6.3-astra", "llm_timeout_sec": 180.0},
+        ).status_code == 200
+        cal = client.get("/api/vts/calibration").json()["calibration"]
+        cal["protected_expressions"] = ["jacket.exp3.json"]
+        cal["protected_hotkeys"] = ["hk_coat"]
+        assert client.put("/api/vts/calibration", json=cal).status_code == 200
+
+        export_resp = client.get("/api/config/export-bundle")
+        assert export_resp.status_code == 200
+        assert secret_key not in export_resp.text
+        bundle = export_resp.json()
+        assert bundle["app_config"]["llm_model"] == "gpt-6.3-astra"
+        assert "llm_api_key" not in bundle["app_config"]
+        assert "default" in bundle["vts_calibrations"]
+        assert bundle["vts_calibrations"]["default"]["protected_expressions"] == ["jacket.exp3.json"]
+        assert len(bundle["custom_presets"]) == 1
+
+        # 4. 删除自定义预设后重新导入配置包，应完整恢复且保留本机 API Key
+        assert client.delete(f"/api/presets/custom/{custom_id}").status_code == 200
+        assert not any(p["id"] == custom_id for p in client.get("/api/presets").json())
+
+        imp_resp = client.post("/api/config/import-bundle", json=bundle)
+        assert imp_resp.status_code == 200
+        imp = imp_resp.json()
+        assert imp["imported_calibrations"] >= 1
+        assert imp["imported_presets"] == 1
+        assert any(p["id"] == custom_id for p in imp["presets"])
+        assert client.get("/api/config").json()["llm_api_key_configured"] is True
+
+
+@pytest.mark.asyncio
+async def test_vts_expression_missing_651_protection_and_locked_skip(tmp_path: Path) -> None:
+    """验证不存在的表情不触发 VTS error 651、展示名自动解析、保护锁在播放循环中安全跳过。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+
+    async with MockVTSServer(host="127.0.0.1", port=0) as mock_vts:
+        status = await runtime.connect_vts(ws_url=mock_vts.url)
+        assert status.connected is True
+        caps = runtime.get_vts_capabilities()
+        first_expr = caps.expressions[0]
+
+        # 1. 不存在的表情直接拦截返回 False，不向 VTS 盲发导致 error 651
+        before_acts = len(mock_vts.expression_activations)
+        assert await runtime.trigger_expression("non_existent_face.exp3.json", active=True) is False
+        assert len(mock_vts.expression_activations) == before_acts
+
+        # 2. 展示名或省略后缀可自动解析为真实 file
+        stem = first_expr.file.replace(".exp3.json", "")
+        assert await runtime.trigger_expression(stem, active=True) is True
+        assert mock_vts.expression_activations[-1]["expressionFile"] == first_expr.file
+
+        # 3. 锁定该表情为换装/常驻保护后，播放循环自动触发应安全跳过
+        cal = runtime.get_vts_calibration().calibration
+        await runtime.update_vts_calibration(
+            cal.model_copy(update={"protected_expressions": [first_expr.file]})
+        )
+        acts_before_lock = len(mock_vts.expression_activations)
+        assert await runtime.trigger_expression(first_expr.file, active=False, from_playback=True) is False
+        assert len(mock_vts.expression_activations) == acts_before_lock
+
+        await runtime.disconnect_vts()

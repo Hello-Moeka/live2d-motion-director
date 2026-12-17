@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from live2d_director.config import AppSettings
 from live2d_director.schemas import (
     AudioAnalysisResult,
     AudioMode,
+    CustomGlobalPreset,
     JobProgress,
     ModelCalibration,
     MotionTrack,
@@ -78,6 +80,10 @@ class ProjectStore:
     def vts_calibration_path(self) -> Path:
         return self.settings.data_dir / "vts_calibration.json"
 
+    @property
+    def custom_presets_path(self) -> Path:
+        return self.settings.data_dir / "custom_presets.json"
+
     def project_dir(self, project_id: str) -> Path:
         # 防止恶意路径穿越
         safe_id = re.sub(r"[^A-Za-z0-9_\-]", "", project_id)
@@ -128,6 +134,8 @@ class ProjectStore:
         extra: dict[str, Any] = {}
         if "director_instruction" in ProjectMeta.model_fields:
             extra["director_instruction"] = director_instruction
+        if "default_seed" in ProjectMeta.model_fields:
+            extra["default_seed"] = secrets.randbelow(899999) + 100000
         meta = ProjectMeta(
             name=name.strip(),
             mode=mode,
@@ -343,3 +351,80 @@ class ProjectStore:
             json.dumps(serialized, ensure_ascii=False, indent=2),
         )
         return ModelCalibration(model_id=target_id)
+
+    def merge_calibrations(self, incoming: dict[str, ModelCalibration]) -> int:
+        """合并导入多套模型校准档案（同名 model_id 覆盖，其余保留）。"""
+        all_cals = self.load_all_calibrations()
+        count = 0
+        for key, cal in incoming.items():
+            target_id = (key or cal.model_id or "").strip() or "default"
+            normalized = ModelCalibration.model_validate(
+                {**cal.model_dump(mode="python"), "model_id": target_id}
+            )
+            all_cals[target_id] = normalized
+            count += 1
+        serialized = {k: v.model_dump(mode="json") for k, v in all_cals.items()}
+        _atomic_write_text(
+            self.vts_calibration_path,
+            json.dumps(serialized, ensure_ascii=False, indent=2),
+        )
+        return count
+
+    def list_custom_presets(self) -> list[CustomGlobalPreset]:
+        """读取 `data/custom_presets.json` 中的全部自定义全局预设。"""
+        if not self.custom_presets_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.custom_presets_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        items: list[CustomGlobalPreset] = []
+        for entry in raw:
+            try:
+                items.append(CustomGlobalPreset.model_validate(entry))
+            except Exception:
+                continue
+        return items
+
+    def _write_custom_presets(self, presets: list[CustomGlobalPreset]) -> None:
+        payload = [p.model_dump(mode="json") for p in presets]
+        _atomic_write_text(
+            self.custom_presets_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+    def save_custom_preset(self, preset: CustomGlobalPreset) -> CustomGlobalPreset:
+        """新增或覆盖保存一条自定义全局预设。"""
+        items = self.list_custom_presets()
+        replaced = False
+        for idx, existing in enumerate(items):
+            if existing.id == preset.id:
+                items[idx] = preset
+                replaced = True
+                break
+        if not replaced:
+            items.insert(0, preset)
+        self._write_custom_presets(items)
+        return preset
+
+    def delete_custom_preset(self, preset_id: str) -> bool:
+        """删除指定自定义全局预设。"""
+        items = self.list_custom_presets()
+        next_items = [p for p in items if p.id != preset_id]
+        if len(next_items) == len(items):
+            return False
+        self._write_custom_presets(next_items)
+        return True
+
+    def merge_custom_presets(self, incoming: list[CustomGlobalPreset]) -> int:
+        """导入合并自定义全局预设（同 ID 覆盖，新增置顶）。"""
+        existing_map = {p.id: p for p in self.list_custom_presets()}
+        count = 0
+        for item in incoming:
+            validated = CustomGlobalPreset.model_validate(item.model_dump(mode="python"))
+            existing_map[validated.id] = validated
+            count += 1
+        self._write_custom_presets(list(existing_map.values()))
+        return count

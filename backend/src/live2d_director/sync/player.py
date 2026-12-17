@@ -974,7 +974,10 @@ class SyncPlaybackEngine:
             except Exception as exc:
                 logger.warning("推送 VTS 表情事件 %s 失败: %s", event.expression, exc)
 
-        await _invoke_callback(self._expression_callback, event)
+        try:
+            await _invoke_callback(self._expression_callback, event)
+        except Exception as exc:
+            logger.warning("expression_callback 执行失败（表情=%s，已忽略继续播放）: %s", event.expression, exc)
 
     async def _emit_hotkey(self, event: HotkeyEvent) -> None:
         self._hotkeys_triggered += 1
@@ -983,7 +986,10 @@ class SyncPlaybackEngine:
                 await self._vts_client.trigger_hotkey(event.hotkey_id)
             except Exception as exc:
                 logger.warning("推送 VTS 热键事件 %s 失败: %s", event.hotkey_id, exc)
-        await _invoke_callback(self._hotkey_callback, event)
+        try:
+            await _invoke_callback(self._hotkey_callback, event)
+        except Exception as exc:
+            logger.warning("hotkey_callback 执行失败（热键=%s，已忽略继续播放）: %s", event.hotkey_id, exc)
 
     async def _reconcile_expressions_at(
         self,

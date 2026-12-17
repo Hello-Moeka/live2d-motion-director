@@ -32,7 +32,8 @@
 - **音素 + 共振峰双通道融合口型**：结合 `PhonemeSegment` 协同发音前瞻与声学包络/共振峰特征，遇双唇音 `BILABIAL`（`b / p / m`）执行二阶滤波后强闭口门控，同步输出标准口型与 VBridger 7 路精细嘴型通道。
 - **二阶弹簧阻尼九轴运动链**：基于 $y + k_1\dot{y} + k_2\ddot{y} = x + k_3\dot{x}$ 临界步长子步迭代求解（60fps 永不发散），独立解耦头部三轴、躯干三轴、空间位移与呼吸，内置 **80–130ms 头身相位滞后** 与跨轴反向平衡，消除僵硬“纸片平移”。
 - **强镜头聚焦眼动、三段式停顿眨眼与眼睑-视线联动**：导演层与眼动层协同保障 85%–92% 时间稳稳聚焦镜头、收敛微扫视杜绝眼神乱飘；采用「余弦平滑闭合 `62–76ms` + 谷底完全闭合停顿 `26–42ms`（防止单帧尖刺被 VTS 平滑吞成半眨抽搐）+ 柔和弹开 `130–165ms`」三段式双目同步眨眼（异步 `0–4ms`），配合对数正态间隔、笑眼上限联动、VOR 反向补偿与 **眼睑-视线垂直联动**（下视自然微垂上眼睑）；全预设内置自然睁眼上限（`eye_open_ceiling` `0.75 ~ 0.84`、硬顶 `≤0.90`）并与 VTS `EyeOpen` 生理映射协同杜绝瞪眼。
-- **双场景表演策略与 7 套风格预设（5 唱歌 + 2 演说）**：唱歌模式内置 **乐句级 5 模态动作语汇状态机**（在轻盈微摇、倾诉歪头前倾、节拍点拍、`1.0–2.5s` 动静留白、温柔侧颜间平滑交叉淡入淡出，拒绝全程单一钟摆），提供 5 套差异化唱歌版本（`natural_cover_singing` 日常翻唱真人面捕版、`idol_fresh_singing` 元气偶像灵动自然版、`energetic_singing` 元气偶像舞台活力版、`ballad_singing` 抒情慢歌柔缓沉浸版、`cool_stage_singing` 酷飒御姐慵懒律动版）与 2 套演说版本（`natural_speech`、`passionate_speech`）。
+- **从容多模态表演策略与 8 套内置预设（6 唱歌 + 2 演说）+ 自定义全局预设**：唱歌模式内置 **乐句级 5 模态动作语汇状态机**，每段语汇保持 **8–16 拍（`≥3.8s`，常见 `4.0–8.0s`）** 并以 `0.95Hz`（~0.85s）丝滑交叉淡入淡出（演说模式自动合并 `<0.70s` 短间隔语段），在轻盈微摇、倾诉歪头前倾、节拍点拍、`1.45–2.45s` 动静留白、温柔侧颜间从容切换。首位内置实机精调推荐版 **`user_tuned_singing`**（自动联动 8 项推荐滑块值），其余涵盖 `natural_cover_singing`、`idol_fresh_singing`、`energetic_singing`、`ballad_singing`、`cool_stage_singing` 与 `natural_speech`、`passionate_speech`，并支持将当前参数一键存为跨项目复用的 **自定义全局预设**。
+- **新建工程自动独立随机种子**：每个新建项目自动生成唯一 `default_seed`，避免不同作品共享同一随机轨迹。
 
 ### 2. 真人面捕随机性与不确定性机理
 通过 `StyleControls.randomness`（`0.0 ~ 1.0`）与可复现随机种子 `seed` 统一调制 6 项结构化随机机理——相同 `seed` 逐帧一致，一键「换一条演绎」即可获得宛如真人重录的新 Take：
@@ -50,13 +51,14 @@
 - **60fps 声学与音乐结构特征**：严格对齐 60fps 输出 10 通道 `AcousticFrames`（非对称 25ms/90ms RMS 包络、VAD、吸气换气检测、`librosa.yin` 周期性门控 F0、4.5–7.5Hz 颤音、共振峰元音特征）、唱歌模式 `BeatGrid` / `MusicSection` 以及中英日跨语种 8 类音素（含双唇音前置闭口段）。
 - **Windows CUDA DLL 自动注册**：`audio/aligner.py` 与 `start.ps1` 自动扫描并注册 `.venv` 内 `nvidia/*/bin`（cuBLAS / cuDNN / NVRTC）与 `torch/lib`，开箱免手动配置系统 CUDA `PATH`。
 
-### 4. 本地 + LLM 混合导演编排
-- **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，离线即可生成完整 `PerformanceScript`。
-- **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 及第三方中转站，默认优先采用 `stream=True` 流式保活聚合（有效规避长音频/中转站 30–60s 断连，默认超时 `120s`，最高支持 `600s`），自动向 LLM 注入对齐台本、7 套预设清单、紧凑输出预算与当前模型真实表情/热键白名单；支持为工程配置 **附加导演提示词 (`director_instruction`)** 与快捷人设芯片高优先级引导风格，内置弹窗一键「测试连通性」测速，异常时输出明确诊断并自动回退本地基线。
+### 4. 本地 + LLM 混合导演编排与换装保护
+- **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，内置动作冷却（`≥4.2s`）与情绪合并（`<3.5s`）从容节奏约束，离线即可生成完整 `PerformanceScript`。
+- **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 及第三方中转站，默认优先采用 `stream=True` 流式保活聚合（有效规避长音频/中转站 30–60s 断连，默认超时 `120s`，最高支持 `600s`），自动向 LLM 注入对齐台本、8 套预设清单、从容节奏原则、紧凑输出预算与当前模型真实表情/热键白名单；支持为工程配置 **附加导演提示词 (`director_instruction`)** 与快捷人设芯片高优先级引导风格，内置弹窗一键「测试连通性」测速，异常时输出明确诊断并自动回退本地基线。
+- **换装 / 配饰 / 常驻表情保护锁**：自动识别中英文换装、外套、发饰、眼镜、配饰、背景等项，并支持用户在面板中手动勾选 `protected_expressions` / `protected_hotkeys`；受保护条目从导演白名单与播放触发双层剔除，绝不误关模型衣服或常驻装饰。
 
 ### 5. 双模式 VTS 驱动、实时模型校准与本地 Web 可视化工作台
-- **双模式自适应驱动与实时模型校准**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；支持按 `model_id` 持久化 `ModelCalibration`（`data/vts_calibration.json`）实时热更新任意参数 `Min/Max` 范围覆写与视觉中心 XY + 头部联动微偏，未覆写时对 VTS `EyeOpenLeft/Right` 保持生理上限防瞪眼，并内置 0.15s 保活心跳与 0.45s 平滑归位。
-- **暗色后期多轨工作台**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（仅顶部时间标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移，下方多轨恢复自然上下滚动；支持 Scrubbing 实时姿态预览）、全局 `Space` 空格键播放/暂停、顶栏实时音量调节与一键静音、右侧双 Tab（**7 套预设分组切换** + **「模型适配 / 视觉中心」2D 十字准星与 16 项参数边界实时预览面板**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
+- **双模式自适应驱动与防 651 播放容错**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；支持按 `model_id` 持久化 `ModelCalibration`（`data/vts_calibration.json`）实时热更新任意参数 `Min/Max` 范围覆写、视觉中心 XY + 头部联动微偏及换装保护锁；未覆写时对 VTS `EyeOpenLeft/Right` 保持生理上限防瞪眼；表情触发自动解析展示名/后缀并预拦截缺失文件，全链路捕获 VTS 651/652 异常绝不中断 60fps 播放，内置 0.15s 保活心跳与 0.45s 平滑归位。
+- **暗色后期多轨工作台与配置包迁移**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（顶部标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移；情绪/动作/表情轨采用 **自动多泳道装箱排版**，同时间段重叠胶囊上下错开、逐个精准可点可拖）、全局 `Space` 空格键播放/暂停、顶栏实时音量调节/一键静音与 **整体配置包一键导出/导入**（脱敏应用配置 + 全部模型校准 + 自定义全局预设，永不导出明文 API Key）、右侧双 Tab（**8 套内置预设 + 自定义全局预设** 与 **「模型适配 / 视觉中心」2D 十字准星 / 参数边界预览 / 换装保护锁**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
 
 ---
 
@@ -140,7 +142,7 @@ npm install
 1. 浏览器访问 **`http://127.0.0.1:5173`**，确认左栏本地加速徽标（`GPU ASR 就绪` / `Demucs 就绪`），点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
 2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」）；**无需手写台本**（可选展开折叠台本区补充精确歌词或插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等标签）。
 3. 点击 **一键分析音频**，本地 GPU 自动完成人声分离、60fps 声学/节拍提取与 ASR 自动听写对齐（可一键将识别文本导入台本区）；可按需填写 **附加导演提示词** 或点选快捷人设芯片，再点击 **本地导演编排** 或 **LLM 智能导演编排**。
-4. 在中央 6 轨时间轴顶部标尺栏使用滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移）、按 `Space` 随时播放/暂停、在顶栏调节实时音量；在右栏切换 **5 套唱歌预设 / 2 套演说预设**、调节 **真人随机感** 与 **换一条演绎（随机种子）**，或切到 **「模型适配 / 视觉中心」** Tab 拖动 2D 十字准星与参数 Min/Max 实时目测适配当前模型。
+4. 在中央 6 轨时间轴顶部标尺栏使用滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移；重叠事件自动多泳道展开不遮挡）、按 `Space` 随时播放/暂停、在顶栏调节实时音量；在右栏切换 **8 套内置预设（推荐首选 `user_tuned_singing`）**、将调好的参数 **存为自定义全局预设**，或切到 **「模型适配 / 视觉中心」** Tab 拖动 2D 十字准星、微调参数 Min/Max 与锁定换装/常驻表情；顶栏支持一键导出/导入整套配置包。
 5. 开启顶栏 **3 秒预备拍倒计时**，配合 OBS 按下录屏并启动同步播放；如需校准音画偏移，参考 [VTube Studio 双模式配置与 OBS 录制指南](docs/VTS_SETUP.md)。
 
 ---
@@ -177,7 +179,7 @@ npm install
 <details>
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
-- **系统与配置**：`GET /api/health`（返回 7 项 `engines` 接线状态与 `capabilities`: `asr_available` / `cuda_available` / `demucs_available` / `sounddevice_available`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/presets`
+- **系统、预设与配置包**：`GET /api/health`（返回 7 项 `engines` 与 4 项 `capabilities`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/config/export-bundle`、`POST /api/config/import-bundle`、`GET /api/presets`、`POST /api/presets/custom`、`DELETE /api/presets/custom/{preset_id}`
 - **VTS 控制、模型校准与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`、`GET / PUT /api/vts/calibration`、`POST /api/vts/calibration/{preview,reset}`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek,volume}`、`PATCH /api/playback/settings`、`WS /ws/events`
@@ -195,6 +197,13 @@ Live2D仿真驱动/
 │   └── architecture.svg                # 系统架构与仿生驱动流水线矢量图
 ├── docs/
 │   └── VTS_SETUP.md                    # VTube Studio 双模式配置与 OBS 同步录制指南
+├── data/                               # 本地运行时持久化目录（已被 .gitignore 忽略）
+│   ├── runtime_config.json             # 本机配置（VTS URL、LLM 设置等）
+│   ├── vts_token.json                  # VTS 插件鉴权 Token
+│   ├── vts_calibration.json            # 按 model_id 保存的参数 Min/Max、视觉中心与换装保护锁
+│   ├── custom_presets.json             # 用户保存的跨项目自定义全局预设
+│   ├── projects/                       # 各工程元数据、音频、分析缓存、剧本与轨迹
+│   └── cache/                          # FFmpeg 标准化音频与 CUDA 人声分离 SHA256 缓存
 ├── backend/
 │   ├── pyproject.toml                  # uv + Python 3.11 工程配置与依赖分组
 │   ├── src/live2d_director/

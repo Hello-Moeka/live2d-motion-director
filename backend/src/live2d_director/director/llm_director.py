@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Collection
 from typing import Any, Literal
 
 from openai import (
@@ -34,6 +35,7 @@ from pydantic import BaseModel, Field, ValidationError
 from live2d_director.config import AppSettings
 from live2d_director.director.local_director import (
     LocalDirector,
+    filter_director_capabilities,
     sanitize_performance_script,
 )
 from live2d_director.schemas.audio import AudioAnalysisResult, AudioMode
@@ -296,7 +298,7 @@ def build_director_messages(
         hotkey_whitelist = []
 
     preset_choices = (
-        "natural_cover_singing|idol_fresh_singing|energetic_singing|"
+        "user_tuned_singing|natural_cover_singing|idol_fresh_singing|energetic_singing|"
         "ballad_singing|cool_stage_singing|natural_speech|passionate_speech"
     )
     user_note = user_instruction.strip()
@@ -313,15 +315,17 @@ def build_director_messages(
         "6. 【眼神交流原则】主体时间（建议 85%–92%）视线 gaze 应稳稳聚焦在 camera（注视观众镜头）保持自然交流感，"
         "仅在关键情绪转折、长间奏或换气停顿时安排短暂克制（0.8–1.6s、低强度 0.45–0.65）的偏移并迅速回望 camera，"
         "严禁高频来回切视线导致眼神乱飘。\n"
-        "7. 【极其重要】expressions 只能使用白名单中真实存在的 file 字符串；严禁编造不在白名单中的 .exp3.json！"
+        "7. 【从容动作节奏原则】保持动作从容自然，相邻关键动作（gestures）间隔建议不少于 3.5–5 秒，"
+        "避免高频切换显得忙乱，情绪区间也应保留自然呼吸感与留白。\n"
+        "8. 【极其重要】expressions 只能使用白名单中真实存在的 file 字符串；严禁编造不在白名单中的 .exp3.json！"
         "若白名单为空，expressions 必须返回空数组 []。激活表情后请配对给出 active=false 的淡出关闭事件。\n"
-        "8. 【极其重要】hotkeys 只能使用白名单中真实存在的 hotkey_id；若白名单为空则返回 []。\n"
-        "9. 【紧凑输出预算】为加速长音频编排并防止 JSON 截断，请保持精炼："
+        "9. 【极其重要】hotkeys 只能使用白名单中真实存在的 hotkey_id；若白名单为空则返回 []。\n"
+        "10. 【紧凑输出预算】为加速长音频编排并防止 JSON 截断，请保持精炼："
         "情绪 emotions 8–24 段、关键动作 gestures 10–28 个、视线 gaze 6–20 段，"
         "每条 reason/note 简短不超过 12 字。\n"
-        "10. style.preset 必须取自以下 7 套预设之一（唱歌 5 套 / 演说 2 套）："
+        "11. style.preset 必须取自以下 8 套预设之一（唱歌 6 套 / 演说 2 套）："
         f"{preset_choices}。\n"
-        "11. 输出 JSON 结构：\n"
+        "12. 输出 JSON 结构：\n"
         "{\n"
         '  "summary": "中文简短导演构思",\n'
         f'  "style": {{"preset": "{preset_choices}", '
@@ -528,16 +532,26 @@ class LLMDirector:
         user_instruction: str = "",
         config_override: LLMDirectorConfig | None = None,
         requested_mode: Literal["llm", "hybrid"] = "llm",
+        protected_expressions: Collection[str] | None = None,
+        protected_hotkeys: Collection[str] | None = None,
     ) -> DirectorResult:
         """异步调用 LLM 生成导演剧本，任何配置缺失、超时、网络或校验错误均优雅回退至本地基线。"""
         cfg = config_override or self.config
         t0 = time.perf_counter()
+        effective_caps = filter_director_capabilities(
+            capabilities,
+            protected_expressions=protected_expressions,
+            protected_hotkeys=protected_hotkeys,
+            exclude_outfit_accessories=True,
+        )
 
         def _fallback(reason: str) -> DirectorResult:
             script = baseline_script or self.local_director.direct(
                 analysis,
                 capabilities=capabilities,
                 style_override=style_override,
+                protected_expressions=protected_expressions,
+                protected_hotkeys=protected_hotkeys,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return DirectorResult(
@@ -562,7 +576,7 @@ class LLMDirector:
 
         messages = build_director_messages(
             analysis,
-            capabilities=capabilities,
+            capabilities=effective_caps,
             baseline_script=baseline_script,
             style_override=style_override,
             user_instruction=user_instruction,
@@ -602,18 +616,18 @@ class LLMDirector:
             logger.warning("LLM 导演输出解析/Pydantic 校验失败，已自动回退本地基线: %s", detail)
             return _fallback(f"validation_error: {detail}")
 
-        # 严格执行时间裁剪、重叠清理与当前模型 .exp3.json / Hotkey 白名单过滤
+        # 严格执行时间裁剪、重叠清理与过滤后的 VTS 表情/热键白名单过滤（自动拦截受保护与换装项）
         sanitized, dropped_exprs, dropped_hotkeys = sanitize_performance_script(
             validated,
             duration=analysis.duration,
-            capabilities=capabilities,
+            capabilities=effective_caps,
         )
         # 若未提供 VTS 模型能力，则拒绝 LLM 凭空编造 .exp3.json 文件名
-        if capabilities is None and sanitized.expressions:
+        if effective_caps is None and sanitized.expressions:
             extra_dropped = [e.expression for e in sanitized.expressions]
             dropped_exprs.extend(extra_dropped)
             sanitized = sanitized.model_copy(update={"expressions": []})
-        if capabilities is None and sanitized.hotkeys:
+        if effective_caps is None and sanitized.hotkeys:
             dropped_hotkeys.extend([h.hotkey_id for h in sanitized.hotkeys])
             sanitized = sanitized.model_copy(update={"hotkeys": []})
 

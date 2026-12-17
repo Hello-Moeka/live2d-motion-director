@@ -575,13 +575,20 @@ class KinematicsEngine:
                 by[window] += -0.12 * np.sin(math.pi * u) * s_eff
                 brow[window] += 0.16 * np.sin(math.pi * u) * s_eff
 
-        # 句间自然对话视线姿态切换（马尔可夫非机械方向转移，语段结束后自然回中）
+        # 句间自然对话视线姿态切换：先合并间隔 < 0.70s 的相邻短语段，避免频繁碎动转头
         if phrase_spans:
+            merged_spans: list[tuple[float, float]] = []
+            for s_start, s_end in phrase_spans:
+                if merged_spans and (s_start - merged_spans[-1][1]) < 0.70:
+                    merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], s_end))
+                else:
+                    merged_spans.append((s_start, s_end))
+
             markov = MarkovDirectionChain(randomness=rand, seed=seed + 17)
-            for t_start, t_end in phrase_spans:
+            for t_start, t_end in merged_spans:
                 direction = markov.next_direction()
-                base_yaw = 0.14 if rand == 0.0 else float(rng.uniform(0.11, 0.26))
-                base_tilt = 0.10 if rand == 0.0 else float(rng.uniform(0.07, 0.20))
+                base_yaw = 0.14 if rand == 0.0 else float(rng.uniform(0.11, 0.24))
+                base_tilt = 0.10 if rand == 0.0 else float(rng.uniform(0.07, 0.18))
                 cur_yaw = direction * base_yaw
                 cur_tilt = -direction * base_tilt * preset.tilt_strength
                 mask = (times >= t_start) & (times <= t_end + 0.35)
@@ -777,8 +784,8 @@ class KinematicsEngine:
     ) -> tuple[FloatArray, FloatArray, FloatArray, list[tuple[float, float, str]]]:
         """乐句级多模态动作语汇状态机（Phrase Motif Scheduler）。
 
-        按 4–8 拍乐句窗口与马尔可夫转移在 5 类真实演唱语汇间切换，
-        并结合音乐段落（主歌/副歌/间奏）动态调节各语汇亲和度与交叉淡入淡出权重。
+        按 8–16 拍（>= 3.8s，常见 4.0–8.0s）从容乐句窗口与马尔可夫转移在 5 类真实演唱语汇间切换，
+        并以 ~0.85s（0.95Hz）柔和交叉淡入淡出过渡，消除频繁碎动切招。
         """
         n = times.shape[0]
         duration = n * dt
@@ -859,20 +866,32 @@ class KinematicsEngine:
 
             motif_name = SINGING_MOTIF_NAMES[motif_idx]
 
-            # 计算窗口时长：stillness_pocket 严格 1.0–2.5s 动静留白，其余为 4–8 拍乐句窗
+            # 计算窗口时长：stillness_pocket 为 1.45–2.45s 动静留白，
+            # 其余演唱语汇放宽至 8–16 拍（最短 >= 3.8s，常见 4.0–8.0s）让表演从容自然
             if motif_name == "stillness_pocket":
-                win_dur = 1.65 if rand <= 0.0 else float(rng.uniform(1.10, 2.35))
+                win_dur = 1.80 if rand <= 0.0 else float(rng.uniform(1.45, 2.45))
             else:
-                beats_in_win = 6 if rand <= 0.0 else int(rng.choice([4, 6, 8], p=[0.35, 0.40, 0.25]))
-                win_dur = float(np.clip(beats_in_win * beat_dur, 1.6, 4.8))
+                beats_in_win = (
+                    12
+                    if rand <= 0.0
+                    else int(rng.choice([8, 10, 12, 14, 16], p=[0.18, 0.22, 0.28, 0.18, 0.14]))
+                )
+                win_dur = float(np.clip(beats_in_win * beat_dur, 3.8, 8.2))
 
             t_end = min(duration, t_cur + win_dur)
-            # 若附近 ±0.35s 有人声乐句结束点，则自然吸附至句尾换语汇
-            if motif_name != "stillness_pocket" and phrase_breaks and t_end < duration - 0.5:
-                for pb in phrase_breaks:
-                    if abs(pb - t_end) <= 0.35 and pb - t_cur >= 1.2:
-                        t_end = min(duration, pb)
+            # 若附近有人声乐句结束点或重要音乐段落边界（如进副歌）且当前语汇 >= 3.8s，则自然吸附切换
+            if motif_name != "stillness_pocket" and t_end < duration - 0.5:
+                snapped = False
+                for sec in analysis.sections:
+                    if sec.start > t_cur + 3.8 and abs(sec.start - t_end) <= 1.25:
+                        t_end = min(duration, sec.start)
+                        snapped = True
                         break
+                if not snapped and phrase_breaks:
+                    for pb in phrase_breaks:
+                        if abs(pb - t_end) <= 0.40 and pb - t_cur >= 3.8:
+                            t_end = min(duration, pb)
+                            break
 
             i0 = max(0, int(math.floor(t_cur / dt)))
             i1 = min(n, int(math.ceil(t_end / dt)))
@@ -894,11 +913,11 @@ class KinematicsEngine:
             step_idx += 1
             t_cur = t_end
 
-        # 二阶低通交叉淡入淡出（~0.45s 丝滑切换，每帧权重严格归一化之和为 1）
+        # 二阶低通柔顺交叉淡入淡出（0.95Hz -> 约 0.85s 丝滑过渡，每帧权重严格归一化之和为 1）
         smooth_weights = np.empty_like(raw_weights)
         for m in range(num_motifs):
             smooth_weights[m] = np.clip(
-                SecondOrderFilter(f=1.15, zeta=0.98, r=0.0).process_array(raw_weights[m], dt=dt),
+                SecondOrderFilter(f=0.95, zeta=0.98, r=0.0).process_array(raw_weights[m], dt=dt),
                 0.0,
                 1.0,
             )
@@ -910,8 +929,8 @@ class KinematicsEngine:
         if np.any(zero_mask):
             smooth_weights[0, zero_mask] = 1.0
 
-        smooth_dir = SecondOrderFilter(f=1.05, zeta=0.96, r=0.0).process_array(raw_dir, dt=dt)
-        smooth_glance = SecondOrderFilter(f=1.40, zeta=0.95, r=0.0).process_array(glance_arc, dt=dt)
+        smooth_dir = SecondOrderFilter(f=0.85, zeta=0.96, r=0.0).process_array(raw_dir, dt=dt)
+        smooth_glance = SecondOrderFilter(f=1.05, zeta=0.95, r=0.0).process_array(glance_arc, dt=dt)
         return smooth_weights, smooth_dir, smooth_glance, timeline
 
     def _build_beat_phase(

@@ -185,6 +185,14 @@ class ModelCalibration(BaseModel):
     model_id: str = Field(default="default", min_length=1, description="目标 VTS 模型 ID")
     visual_center: VisualCenterConfig = Field(default_factory=VisualCenterConfig)
     overrides: dict[str, ParameterRangeOverride] = Field(default_factory=dict)
+    protected_expressions: list[str] = Field(
+        default_factory=list,
+        description="禁止导演自动触发/关闭的保留表情（如换装/发饰/常驻表情）",
+    )
+    protected_hotkeys: list[str] = Field(
+        default_factory=list,
+        description="禁止导演自动触发的保留热键（如衣服/配饰开关）",
+    )
 
 
 # 独立九轴 + VBridger 精细口型增强模式的全部自定义参数规范

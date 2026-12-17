@@ -83,7 +83,7 @@ class LLMTestResponse(BaseModel):
 
 
 class StylePresetInfo(BaseModel):
-    """风格预设元数据与默认参数。"""
+    """风格预设元数据与默认参数（内置预设 + 用户自定义全局预设）。"""
 
     id: str
     name: str
@@ -92,6 +92,20 @@ class StylePresetInfo(BaseModel):
     recommended_mode: AudioMode
     accent_color: str
     style: StyleControls
+    is_custom: bool = False
+    base_preset: str = ""
+    director_instruction: str = ""
+
+
+class CreateCustomPresetRequest(BaseModel):
+    """保存自定义全局预设请求体。"""
+
+    name: str = Field(..., min_length=1, max_length=60)
+    description: str = Field(default="", max_length=240)
+    recommended_mode: Literal["singing", "speech"] = "singing"
+    base_preset: str = Field(default="user_tuned_singing", min_length=1)
+    style: StyleControls
+    director_instruction: str = ""
 
 
 class VTSConnectRequest(BaseModel):
@@ -182,6 +196,16 @@ class CalibrationPreviewResponse(BaseModel):
     value: float
     applied_values: dict[str, float] = Field(default_factory=dict)
     sent_to_vts: bool
+
+
+class ConfigBundleImportResponse(BaseModel):
+    """导入配置包后的合并统计与最新状态快照。"""
+
+    imported_calibrations: int
+    imported_presets: int
+    config: PublicConfigResponse
+    calibration: CalibrationStateResponse
+    presets: list[StylePresetInfo]
 
 
 class CreateProjectRequest(BaseModel):

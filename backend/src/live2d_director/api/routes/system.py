@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
 
 from live2d_director.api.models import (
+    ConfigBundleImportResponse,
     ConfigUpdateRequest,
+    CreateCustomPresetRequest,
     HealthResponse,
     LLMTestRequest,
     LLMTestResponse,
     PublicConfigResponse,
     StylePresetInfo,
 )
-from live2d_director.api.runtime import DirectorRuntime, build_style_presets
+from live2d_director.api.runtime import DirectorRuntime
+from live2d_director.schemas import ConfigBundle
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -44,6 +49,33 @@ async def test_llm_connection(
     return await _runtime(request).test_llm_connection(body)
 
 
+@router.get("/config/export-bundle", response_model=ConfigBundle)
+async def export_config_bundle(request: Request) -> ConfigBundle:
+    return _runtime(request).export_config_bundle()
+
+
+@router.post("/config/import-bundle", response_model=ConfigBundleImportResponse)
+async def import_config_bundle(
+    body: ConfigBundle, request: Request
+) -> ConfigBundleImportResponse:
+    return await _runtime(request).import_config_bundle(body)
+
+
 @router.get("/presets", response_model=list[StylePresetInfo])
-async def list_presets() -> list[StylePresetInfo]:
-    return build_style_presets()
+async def list_presets(request: Request) -> list[StylePresetInfo]:
+    return _runtime(request).list_all_presets()
+
+
+@router.post("/presets/custom", response_model=StylePresetInfo, status_code=201)
+async def create_custom_preset(
+    body: CreateCustomPresetRequest, request: Request
+) -> StylePresetInfo:
+    return _runtime(request).create_custom_preset(body)
+
+
+@router.delete("/presets/custom/{preset_id}")
+async def delete_custom_preset(preset_id: str, request: Request) -> dict[str, Any]:
+    deleted = _runtime(request).delete_custom_preset(preset_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"自定义预设不存在: {preset_id}")
+    return {"deleted": True, "preset_id": preset_id}

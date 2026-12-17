@@ -16,6 +16,8 @@ from live2d_director.schemas import (
     AlignedWord,
     AudioAnalysisResult,
     AudioMode,
+    ConfigBundle,
+    CustomGlobalPreset,
     CustomParameterSpec,
     EmotionLabel,
     EmotionSpan,
@@ -274,3 +276,53 @@ def test_model_calibration_and_visual_center_validation() -> None:
         VisualCenterConfig(gaze_x=0.7)
     with pytest.raises(ValidationError):
         VisualCenterConfig(head_y=-16.0)
+
+
+def test_protected_items_default_seed_custom_preset_and_config_bundle() -> None:
+    cal = ModelCalibration(
+        model_id="m01",
+        protected_expressions=["jacket_off.exp3.json", "glasses.exp3.json"],
+        protected_hotkeys=["hk-coat-toggle"],
+    )
+    assert cal.protected_expressions == ["jacket_off.exp3.json", "glasses.exp3.json"]
+    assert cal.protected_hotkeys == ["hk-coat-toggle"]
+
+    meta = ProjectMeta(name="随机种子工程", default_seed=345678)
+    assert meta.default_seed == 345678
+    assert ProjectMeta(name="默认无种子").default_seed is None
+    with pytest.raises(ValidationError):
+        ProjectMeta(name="非法负种子", default_seed=-1)
+
+    custom_preset = CustomGlobalPreset(
+        id="custom_live_v1",
+        name="我的精调演唱",
+        description="偏舒缓自然口型清晰",
+        recommended_mode="singing",
+        base_preset="user_tuned_singing",
+        style=StyleControls(
+            preset="user_tuned_singing",
+            amplitude=1.0,
+            energy=0.85,
+            groove=0.8,
+            blink_rate=1.2,
+            gaze_activity=1.05,
+            lipsync_gain=1.35,
+            smoothing=0.5,
+            randomness=0.72,
+            seed=123456,
+        ),
+        director_instruction="副歌柔和微笑不要频繁甩头",
+        created_at="2026-12-17T16:00:00Z",
+    )
+    bundle = ConfigBundle(
+        version="1.0",
+        exported_at="2026-12-17T16:00:00Z",
+        app_config={"vts_ws_url": "ws://127.0.0.1:8001", "llm_model": "gpt-4o-mini"},
+        vts_calibrations={"m01": cal},
+        custom_presets=[custom_preset],
+    )
+    restored = ConfigBundle.model_validate_json(bundle.model_dump_json())
+    assert restored.version == "1.0"
+    assert restored.vts_calibrations["m01"].protected_hotkeys == ["hk-coat-toggle"]
+    assert restored.custom_presets[0].id == "custom_live_v1"
+    assert restored.custom_presets[0].style.lipsync_gain == pytest.approx(1.35)

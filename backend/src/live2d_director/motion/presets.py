@@ -1,8 +1,9 @@
 """开箱即用的仿生表演风格预设与物理调优参数解析。
 
-内置 7 套面向真实 VTube Studio 录屏手感精调的预设（5 套唱歌 + 2 套演说）：
+内置 8 套面向真实 VTube Studio 录屏手感精调的预设（6 套唱歌 + 2 套演说）：
 
-唱歌版本（5 套）：
+唱歌版本（6 套）：
+- ``user_tuned_singing``：精调自然演唱 · 推荐版（实机精调默认滑块组合，九轴舒展、口型清晰、切招从容）
 - ``natural_cover_singing``：日常翻唱 · 真人面捕版（最克制自然、留白多、幅值柔和、轻歪头与自然眼神）
 - ``idol_fresh_singing``：元气偶像 · 灵动自然版（轻盈俏皮、多乐句语汇切换、小幅弹性点拍与笑眼）
 - ``energetic_singing``：元气偶像 · 舞台活力版（保留旧 key 兼容，幅值收敛至舒适区并带完整多语汇切换）
@@ -88,8 +89,59 @@ class MotionPreset:
     # 真人面捕随机性与不确定性强度 [0, 1]（由 StyleControls.randomness 注入）
     randomness: float = 0.5
 
+    # 可选的 UI 推荐默认滑块值（如 user_tuned_singing 实机精调组合，供前端点击预设时同步滑块）
+    default_controls: dict[str, float] | None = None
+
 
 PRESETS: dict[str, MotionPreset] = {
+    "user_tuned_singing": MotionPreset(
+        name="user_tuned_singing",
+        display_name="精调自然演唱 · 推荐版",
+        description="基于实机录屏手感精调的黄金参数组合，九轴舒展从容、口型咬字清晰、眨眼灵动自然且切招不死板。",
+        recommended_mode="singing",
+        head_dynamics=(2.25, 0.80, 0.18),
+        body_dynamics=(1.22, 0.90, 0.06),
+        pos_dynamics=(1.28, 0.92, 0.04),
+        brow_dynamics=(3.65, 0.84, 0.14),
+        mouth_dynamics=(10.20, 0.84, 0.22),
+        head_body_delay_ms=108.0,
+        body_follow_ratio=0.46,
+        counter_balance_ratio=0.23,
+        head_amplitude=0.56,
+        body_amplitude=0.54,
+        pos_amplitude=0.45,
+        groove_strength=0.50,
+        nod_strength=0.40,
+        tilt_strength=0.66,
+        high_note_lift=0.66,
+        vibrato_resonance=0.52,
+        idle_drift_strength=0.48,
+        breath_base_freq_hz=0.26,
+        breath_depth=0.75,
+        blink_mean_interval_s=3.95,
+        double_blink_prob=0.08,
+        vor_gain=0.64,
+        gaze_activity=0.40,
+        smile_eye_squint=0.25,
+        singing_eye_close_tendency=0.44,
+        lipsync_gain=0.92,
+        mouth_smile_base=0.58,
+        brow_expressiveness=0.78,
+        cheek_puff_gain=0.22,
+        eye_open_ceiling=0.82,
+        motif_weights=(0.28, 0.24, 0.16, 0.16, 0.16),
+        randomness=0.72,
+        default_controls={
+            "amplitude": 1.00,
+            "energy": 0.85,
+            "groove": 0.80,
+            "blink_rate": 1.20,
+            "gaze_activity": 1.05,
+            "lipsync_gain": 1.35,
+            "smoothing": 0.50,
+            "randomness": 0.72,
+        },
+    ),
     "natural_cover_singing": MotionPreset(
         name="natural_cover_singing",
         display_name="日常翻唱 · 真人面捕版",
@@ -361,7 +413,7 @@ def get_preset(name: str) -> MotionPreset:
 
 
 def list_presets() -> list[MotionPreset]:
-    """返回全部内置风格预设列表（5 套唱歌 + 2 套演说）。"""
+    """返回全部内置风格预设列表（6 套唱歌 + 2 套演说）。"""
     return list(PRESETS.values())
 
 
