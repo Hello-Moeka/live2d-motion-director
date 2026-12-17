@@ -1,0 +1,222 @@
+"""API 请求与响应 DTO 定义。"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from live2d_director.schemas import (
+    AudioMode,
+    PerformanceScript,
+    StyleControls,
+    VTSDriverMode,
+)
+
+
+class HealthResponse(BaseModel):
+    """系统健康检查响应。"""
+
+    status: str = "ok"
+    version: str = "0.1.0"
+    vts_connected: bool = False
+    vts_authenticated: bool = False
+    driver_mode: VTSDriverMode = VTSDriverMode.STANDARD
+    engines: dict[str, bool] = Field(default_factory=dict)
+
+
+class PublicConfigResponse(BaseModel):
+    """对外暴露的运行时配置（永不返回明文 API Key）。"""
+
+    vts_ws_url: str
+    vts_default_mode: VTSDriverMode
+    fps: int
+    audio_offset_ms: float
+    countdown_seconds: float
+    llm_enabled: bool
+    llm_base_url: str
+    llm_model: str
+    llm_timeout_sec: float
+    llm_temperature: float
+    llm_api_key_configured: bool
+    llm_api_key_masked: str = ""
+    whisper_model_size: str
+    whisper_device: str
+
+
+class ConfigUpdateRequest(BaseModel):
+    """更新本机 VTS / LLM / 同步配置请求体。"""
+
+    vts_ws_url: str | None = Field(default=None, min_length=5)
+    vts_default_mode: VTSDriverMode | None = None
+    audio_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
+    countdown_seconds: float | None = Field(default=None, ge=0.0, le=10.0)
+    llm_enabled: bool | None = None
+    llm_api_key: str | None = None
+    clear_llm_api_key: bool = False
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_timeout_sec: float | None = Field(default=None, gt=1.0, le=300.0)
+    llm_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class StylePresetInfo(BaseModel):
+    """风格预设元数据与默认参数。"""
+
+    id: str
+    name: str
+    subtitle: str
+    description: str
+    recommended_mode: AudioMode
+    accent_color: str
+    style: StyleControls
+
+
+class VTSConnectRequest(BaseModel):
+    """连接 VTS WebSocket 请求体。"""
+
+    ws_url: str | None = None
+    driver_mode: VTSDriverMode | None = None
+
+
+class VTSModeRequest(BaseModel):
+    """切换 VTS 双驱动模式请求体。"""
+
+    mode: VTSDriverMode
+
+
+class VTSTestPulseRequest(BaseModel):
+    """VTS 单项动作/表情测试脉冲请求体。"""
+
+    pulse_type: Literal["nod", "blink", "lipsync", "smile", "body_sway"]
+    duration_sec: float = Field(default=1.2, ge=0.3, le=5.0)
+
+
+class VTSTestPulseResponse(BaseModel):
+    """VTS 单项测试脉冲结果。"""
+
+    pulse_type: str
+    duration_sec: float
+    frames_sent: int
+    sent_to_vts: bool
+    message: str
+
+
+class VTSExpressionTriggerRequest(BaseModel):
+    """手动测试切换 VTS 表情请求体。"""
+
+    expression_file: str = Field(..., min_length=1)
+    active: bool = True
+    fade_time: float = Field(default=0.25, ge=0.0, le=2.0)
+
+
+class VTSHotkeyTriggerRequest(BaseModel):
+    """手动触发 VTS 热键请求体。"""
+
+    hotkey_id: str = Field(..., min_length=1)
+
+
+class CreateProjectRequest(BaseModel):
+    """新建工程请求体。"""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    mode: AudioMode = AudioMode.SPEECH
+    script_text: str = ""
+    separate_vocals: bool = False
+    driver_mode: VTSDriverMode = VTSDriverMode.STANDARD
+
+
+class UpdateProjectRequest(BaseModel):
+    """更新工程元信息请求体。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    mode: AudioMode | None = None
+    script_text: str | None = None
+    separate_vocals: bool | None = None
+    driver_mode: VTSDriverMode | None = None
+    audio_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
+
+
+class AnalyzeProjectRequest(BaseModel):
+    """触发异步音频分析与台本对齐请求体。"""
+
+    mode: AudioMode | None = None
+    separate_vocals: bool | None = None
+    script_text: str | None = None
+
+
+class DirectProjectRequest(BaseModel):
+    """触发本地/LLM 混合导演编排请求体。"""
+
+    mode: Literal["local", "llm", "hybrid"] = "local"
+    preset: str | None = None
+
+
+class ScriptUpdateResponse(BaseModel):
+    """剧本/风格更新并重算轨迹后的响应。"""
+
+    script: PerformanceScript
+    motion_summary: dict[str, Any]
+    recompute_ms: float
+    fallback_reason: str | None = None
+
+
+class PreviewCurvesResponse(BaseModel):
+    """降采样 60fps 关键参数预览曲线响应。"""
+
+    fps: int
+    duration: float
+    num_frames: int
+    times: list[float]
+    channels: dict[str, list[float]]
+
+
+class PlaybackStateResponse(BaseModel):
+    """实时同步播放与录制状态。"""
+
+    state: Literal["stopped", "countdown", "playing", "paused"] = "stopped"
+    project_id: str | None = None
+    current_time: float = 0.0
+    duration: float = 0.0
+    is_looping: bool = False
+    loop_start: float = 0.0
+    loop_end: float = 0.0
+    av_offset_ms: float = 0.0
+    countdown_seconds: float = 3.0
+    countdown_remaining: float = 0.0
+    recording_mode: bool = False
+    clock_mode: Literal["browser", "local_audio"] = "browser"
+
+
+class PlaybackPlayRequest(BaseModel):
+    """启动同步播放/倒计时录制请求体。"""
+
+    project_id: str
+    start_time: float | None = Field(default=None, ge=0.0)
+    is_looping: bool | None = None
+    loop_start: float | None = Field(default=None, ge=0.0)
+    loop_end: float | None = Field(default=None, ge=0.0)
+    recording_mode: bool = False
+    countdown_seconds: float | None = Field(default=None, ge=0.0, le=10.0)
+    av_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
+    clock_mode: Literal["browser", "local_audio"] | None = None
+
+
+class PlaybackSeekRequest(BaseModel):
+    """拖动/定位播放游标并实时推流预览请求体。"""
+
+    project_id: str | None = None
+    time_sec: float = Field(..., ge=0.0)
+    preview_vts: bool = True
+
+
+class PlaybackSettingsRequest(BaseModel):
+    """调整播放循环、延迟补偿与录制参数请求体。"""
+
+    av_offset_ms: float | None = Field(default=None, ge=-2000.0, le=2000.0)
+    is_looping: bool | None = None
+    loop_start: float | None = Field(default=None, ge=0.0)
+    loop_end: float | None = Field(default=None, ge=0.0)
+    countdown_seconds: float | None = Field(default=None, ge=0.0, le=10.0)
+    recording_mode: bool | None = None
+    clock_mode: Literal["browser", "local_audio"] | None = None

@@ -1,0 +1,278 @@
+"""基于本地 JSON + 目录结构的工程与缓存持久化存储。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from live2d_director.config import AppSettings
+from live2d_director.schemas import (
+    AudioAnalysisResult,
+    AudioMode,
+    JobProgress,
+    MotionTrack,
+    PerformanceScript,
+    ProjectMeta,
+    ProjectState,
+    VTSDriverMode,
+)
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
+ALLOWED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """原子写入 UTF-8 文本文件，避免中断导致 JSON 损坏。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """原子写入二进制文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, path)
+
+
+def sanitize_filename(filename: str) -> str:
+    """清理上传文件名，防止路径遍历并保留合法后缀。"""
+    base = Path(filename).name.strip() or "audio.wav"
+    cleaned = _SAFE_FILENAME_RE.sub("_", base)
+    return cleaned[:120] or "audio.wav"
+
+
+def summarize_motion_track(track: MotionTrack) -> dict[str, Any]:
+    """生成轻量 MotionTrack 摘要信息供工程视图展示。"""
+    return {
+        "fps": track.fps,
+        "duration": track.duration,
+        "num_frames": track.num_frames,
+        "preset": track.preset,
+        "seed": track.seed,
+        "expression_event_count": len(track.expression_events),
+        "hotkey_event_count": len(track.hotkey_events),
+    }
+
+
+class ProjectStore:
+    """管理本地磁盘上的工程元数据、音频文件以及分析/剧本/轨迹缓存。"""
+
+    def __init__(self, settings: AppSettings) -> None:
+        self.settings = settings
+        self.settings.ensure_directories()
+
+    @property
+    def runtime_config_path(self) -> Path:
+        return self.settings.data_dir / "runtime_config.json"
+
+    def project_dir(self, project_id: str) -> Path:
+        # 防止恶意路径穿越
+        safe_id = re.sub(r"[^A-Za-z0-9_\-]", "", project_id)
+        if not safe_id or safe_id != project_id:
+            raise ValueError(f"非法工程 ID: {project_id!r}")
+        return self.settings.projects_dir / safe_id
+
+    def _meta_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "meta.json"
+
+    def _analysis_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "analysis.json"
+
+    def _script_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "script.json"
+
+    def _motion_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "motion_track.json"
+
+    def list_projects(self) -> list[ProjectMeta]:
+        """列出全部工程元信息，按最近更新时间倒序排列。"""
+        projects: list[ProjectMeta] = []
+        if not self.settings.projects_dir.exists():
+            return projects
+        for entry in self.settings.projects_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            meta_file = entry / "meta.json"
+            if not meta_file.is_file():
+                continue
+            try:
+                projects.append(ProjectMeta.model_validate_json(meta_file.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        projects.sort(key=lambda item: item.updated_at, reverse=True)
+        return projects
+
+    def create_project(
+        self,
+        name: str,
+        mode: AudioMode = AudioMode.SPEECH,
+        script_text: str = "",
+        separate_vocals: bool = False,
+        driver_mode: VTSDriverMode = VTSDriverMode.STANDARD,
+    ) -> ProjectMeta:
+        """创建新工程目录并写入 `meta.json`。"""
+        meta = ProjectMeta(
+            name=name.strip(),
+            mode=mode,
+            script_text=script_text,
+            separate_vocals=separate_vocals,
+            driver_mode=driver_mode,
+            audio_offset_ms=self.settings.audio_offset_ms,
+        )
+        pdir = self.project_dir(meta.project_id)
+        (pdir / "audio").mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(self._meta_path(meta.project_id), meta.model_dump_json(indent=2))
+        return meta
+
+    def get_project_meta(self, project_id: str) -> ProjectMeta | None:
+        """加载单个工程的元信息，不存在返回 None。"""
+        try:
+            meta_file = self._meta_path(project_id)
+        except ValueError:
+            return None
+        if not meta_file.is_file():
+            return None
+        return ProjectMeta.model_validate_json(meta_file.read_text(encoding="utf-8"))
+
+    def update_project_meta(self, project_id: str, **updates: Any) -> ProjectMeta:
+        """局部更新工程元信息并刷新 `updated_at`。"""
+        meta = self.get_project_meta(project_id)
+        if meta is None:
+            raise KeyError(f"工程不存在: {project_id}")
+        filtered = {k: v for k, v in updates.items() if v is not None}
+        filtered["updated_at"] = datetime.now(UTC)
+        updated = meta.model_copy(update=filtered)
+        _atomic_write_text(self._meta_path(project_id), updated.model_dump_json(indent=2))
+        return updated
+
+    def delete_project(self, project_id: str) -> bool:
+        """彻底删除工程目录及其全部缓存文件。"""
+        try:
+            pdir = self.project_dir(project_id)
+        except ValueError:
+            return False
+        if not pdir.exists():
+            return False
+        shutil.rmtree(pdir)
+        return True
+
+    def save_audio(self, project_id: str, filename: str, content: bytes) -> ProjectMeta:
+        """保存工程上传的音频文件并更新工程元数据。"""
+        meta = self.get_project_meta(project_id)
+        if meta is None:
+            raise KeyError(f"工程不存在: {project_id}")
+        safe_name = sanitize_filename(filename)
+        ext = Path(safe_name).suffix.lower()
+        if ext and ext not in ALLOWED_AUDIO_EXTENSIONS:
+            raise ValueError(
+                f"不支持的音频格式 '{ext}'，仅支持 {', '.join(sorted(ALLOWED_AUDIO_EXTENSIONS))}"
+            )
+        audio_dir = self.project_dir(project_id) / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        # 清理旧音频文件，保持工程目录整洁
+        for old_file in audio_dir.iterdir():
+            if old_file.is_file():
+                old_file.unlink(missing_ok=True)
+        target = audio_dir / safe_name
+        _atomic_write_bytes(target, content)
+        return self.update_project_meta(
+            project_id,
+            audio_filename=safe_name,
+            audio_path=str(target.resolve()),
+        )
+
+    def get_audio_path(self, project_id: str) -> Path | None:
+        """解析工程音频文件的绝对路径。"""
+        meta = self.get_project_meta(project_id)
+        if meta is None or not meta.audio_path:
+            return None
+        path = Path(meta.audio_path)
+        return path if path.is_file() else None
+
+    def save_analysis(self, project_id: str, analysis: AudioAnalysisResult) -> None:
+        """持久化音频分析结果。"""
+        if self.get_project_meta(project_id) is None:
+            raise KeyError(f"工程不存在: {project_id}")
+        _atomic_write_text(self._analysis_path(project_id), analysis.model_dump_json())
+        self.update_project_meta(project_id)
+
+    def load_analysis(self, project_id: str) -> AudioAnalysisResult | None:
+        """加载工程缓存的音频分析结果。"""
+        path = self._analysis_path(project_id)
+        if not path.is_file():
+            return None
+        return AudioAnalysisResult.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_script(self, project_id: str, script: PerformanceScript) -> None:
+        """持久化可编辑表演剧本。"""
+        if self.get_project_meta(project_id) is None:
+            raise KeyError(f"工程不存在: {project_id}")
+        _atomic_write_text(self._script_path(project_id), script.model_dump_json(indent=2))
+        self.update_project_meta(project_id)
+
+    def load_script(self, project_id: str) -> PerformanceScript | None:
+        """加载工程缓存的表演剧本。"""
+        path = self._script_path(project_id)
+        if not path.is_file():
+            return None
+        return PerformanceScript.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_motion_track(self, project_id: str, track: MotionTrack) -> None:
+        """持久化 60fps 动作参数轨迹缓存。"""
+        if self.get_project_meta(project_id) is None:
+            raise KeyError(f"工程不存在: {project_id}")
+        _atomic_write_text(self._motion_path(project_id), track.model_dump_json())
+        self.update_project_meta(project_id)
+
+    def load_motion_track(self, project_id: str) -> MotionTrack | None:
+        """加载工程缓存的 60fps 动作参数轨迹。"""
+        path = self._motion_path(project_id)
+        if not path.is_file():
+            return None
+        return MotionTrack.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def get_project_state(
+        self, project_id: str, active_job: JobProgress | None = None
+    ) -> ProjectState | None:
+        """构建完整工程状态视图（供前端工作台一次加载）。"""
+        meta = self.get_project_meta(project_id)
+        if meta is None:
+            return None
+        analysis = self.load_analysis(project_id)
+        script = self.load_script(project_id)
+        track = self.load_motion_track(project_id)
+        return ProjectState(
+            meta=meta,
+            has_analysis=analysis is not None,
+            has_script=script is not None,
+            has_motion=track is not None,
+            analysis=analysis,
+            script=script,
+            motion_summary=summarize_motion_track(track) if track is not None else None,
+            active_job=active_job,
+        )
+
+    def load_runtime_config(self) -> dict[str, Any]:
+        """读取持久化的本机运行时配置覆盖（如 VTS URL 与 LLM 设置）。"""
+        if not self.runtime_config_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.runtime_config_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def save_runtime_config(self, payload: dict[str, Any]) -> None:
+        """原子持久化本机运行时配置覆盖。"""
+        _atomic_write_text(
+            self.runtime_config_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )

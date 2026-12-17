@@ -1,0 +1,396 @@
+"""FastAPI 后端路由、工程持久化、VTS 联调、异步分析、剧本重算、播放控制与 WebSocket 集成测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from live2d_director.api.app import create_app
+from live2d_director.config import AppSettings
+from live2d_director.schemas import (
+    EmotionLabel,
+    EmotionSpan,
+    ExpressionEvent,
+    StyleControls,
+)
+from live2d_director.vts.mock_server import MockVTSServer
+
+
+def _make_wav_bytes(duration_sec: float = 1.2, sr: int = 44100) -> bytes:
+    """合成一段包含说话语段与停顿的纯净 WAV 字节流（零外部文件依赖）。"""
+    t = np.linspace(0.0, duration_sec, int(sr * duration_sec), endpoint=False, dtype=np.float32)
+    env = np.where((t > 0.1) & (t < duration_sec - 0.1), 0.45, 0.01).astype(np.float32)
+    wave = env * (0.65 * np.sin(2.0 * np.pi * 220.0 * t) + 0.25 * np.sin(2.0 * np.pi * 440.0 * t))
+    buf = io.BytesIO()
+    sf.write(buf, wave, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+def _make_test_app(tmp_path: Path):
+    settings = AppSettings(
+        data_dir=tmp_path / "data",
+        vts_token_path=tmp_path / "data" / "vts_token.json",
+    )
+    settings.ensure_directories()
+    return create_app(settings=settings)
+
+
+def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+        health = resp.json()
+        assert health["status"] == "ok"
+        assert "engines" in health
+
+        presets_resp = client.get("/api/presets")
+        assert presets_resp.status_code == 200
+        presets = presets_resp.json()
+        preset_ids = {item["id"] for item in presets}
+        assert {"energetic_singing", "ballad_singing", "natural_speech", "passionate_speech"} == preset_ids
+        for item in presets:
+            assert 0.0 <= item["style"]["randomness"] <= 1.0
+
+        secret = "sk-live2d-super-secret-9876543210"
+        upd = client.put(
+            "/api/config",
+            json={
+                "vts_ws_url": "ws://127.0.0.1:18001",
+                "llm_enabled": True,
+                "llm_api_key": secret,
+                "llm_base_url": "https://api.deepseek.com/v1",
+                "llm_model": "deepseek-chat",
+                "audio_offset_ms": -35.0,
+            },
+        )
+        assert upd.status_code == 200
+        cfg = upd.json()
+        assert cfg["vts_ws_url"] == "ws://127.0.0.1:18001"
+        assert cfg["llm_enabled"] is True
+        assert cfg["llm_api_key_configured"] is True
+        assert "****" in cfg["llm_api_key_masked"]
+        assert secret not in upd.text
+
+        # 再次更新其他配置，不传 key 应保留已有密钥
+        upd2 = client.put("/api/config", json={"llm_temperature": 0.6})
+        assert upd2.status_code == 200
+        assert upd2.json()["llm_api_key_configured"] is True
+        assert secret not in upd2.text
+
+        # 显式清除密钥
+        upd3 = client.put("/api/config", json={"clear_llm_api_key": True})
+        assert upd3.status_code == 200
+        assert upd3.json()["llm_api_key_configured"] is False
+        assert upd3.json()["llm_api_key_masked"] == ""
+
+
+def test_project_crud_and_audio_upload_streaming(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    wav_bytes = _make_wav_bytes(1.0)
+
+    with TestClient(app) as client:
+        # Create
+        create_resp = client.post(
+            "/api/projects",
+            json={
+                "name": "测试翻唱工程",
+                "mode": "singing",
+                "script_text": "[微笑]星光闪烁",
+                "separate_vocals": False,
+            },
+        )
+        assert create_resp.status_code == 201
+        meta = create_resp.json()
+        pid = meta["project_id"]
+        assert meta["name"] == "测试翻唱工程"
+        assert meta["mode"] == "singing"
+
+        # List
+        list_resp = client.get("/api/projects")
+        assert list_resp.status_code == 200
+        assert any(p["project_id"] == pid for p in list_resp.json())
+
+        # Patch
+        patch_resp = client.patch(f"/api/projects/{pid}", json={"name": "新工程名", "audio_offset_ms": 25.0})
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["name"] == "新工程名"
+        assert patch_resp.json()["audio_offset_ms"] == 25.0
+
+        # Reject invalid extension
+        bad_upload = client.post(
+            f"/api/projects/{pid}/audio",
+            files={"file": ("notes.txt", b"not audio", "text/plain")},
+        )
+        assert bad_upload.status_code == 400
+
+        # Upload WAV
+        up_resp = client.post(
+            f"/api/projects/{pid}/audio",
+            files={"file": ("demo.wav", wav_bytes, "audio/wav")},
+        )
+        assert up_resp.status_code == 200
+        assert up_resp.json()["audio_filename"] == "demo.wav"
+
+        # Stream WAV back
+        audio_resp = client.get(f"/api/projects/{pid}/audio")
+        assert audio_resp.status_code == 200
+        assert audio_resp.content == wav_bytes
+
+        # Delete
+        del_resp = client.delete(f"/api/projects/{pid}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+        assert client.get(f"/api/projects/{pid}").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_vts_routes_end_to_end_with_mock_server(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+
+    async with MockVTSServer(host="127.0.0.1", port=0) as mock_vts:
+        status = await runtime.connect_vts(ws_url=mock_vts.url)
+        assert status.connected is True
+        assert status.authenticated is True
+        assert status.model_info is not None
+        assert status.model_info.model_loaded is True
+
+        caps = await runtime.refresh_vts_capabilities()
+        assert len(caps.expressions) >= 1
+        assert len(caps.default_parameters) >= 1
+
+        # 切换为增强模式并幂等注册 12 个自定义参数
+        mode_status = await runtime.set_vts_mode(status.driver_mode.ENHANCED)
+        assert mode_status.driver_mode.value == "enhanced"
+
+        reg = await runtime.register_enhanced_parameters()
+        assert reg["connected"] is True
+        assert reg["total_count"] == 12
+        assert reg["registered_count"] == 12
+        checklist = runtime.get_binding_checklist()
+        assert len(checklist) == 12
+        assert all(item.registered for item in checklist)
+
+        # 发送单项测试脉冲（点头与九轴身体晃动）
+        nod_res = await runtime.send_test_pulse("nod", duration_sec=0.35)
+        assert nod_res.sent_to_vts is True
+        assert nod_res.frames_sent >= 12
+
+        sway_res = await runtime.send_test_pulse("body_sway", duration_sec=0.35)
+        assert sway_res.sent_to_vts is True
+        assert len(mock_vts.injected_frames) >= 20
+
+        # 手动触发一个表情
+        expr_file = caps.expressions[0].file
+        assert await runtime.trigger_expression(expr_file, active=True, fade_time=0.2) is True
+
+        disc = await runtime.disconnect_vts()
+        assert disc.connected is False
+
+
+def test_async_analyze_direct_script_edit_recompute_and_curves(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    wav_bytes = _make_wav_bytes(1.2)
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/projects",
+            json={
+                "name": "演说全链路测试",
+                "mode": "speech",
+                "script_text": "[微笑]大家好，[点头]欢迎来到直播间！",
+            },
+        ).json()["project_id"]
+
+        assert client.post(
+            f"/api/projects/{pid}/audio",
+            files={"file": ("speech.wav", wav_bytes, "audio/wav")},
+        ).status_code == 200
+
+        # 启动异步音频分析任务
+        job_resp = client.post(
+            f"/api/projects/{pid}/analyze",
+            json={"mode": "speech", "separate_vocals": False},
+        )
+        assert job_resp.status_code == 202
+        job_id = job_resp.json()["job_id"]
+
+        # 轮询至任务完成
+        final_job = None
+        for _ in range(100):
+            polled = client.get(f"/api/projects/{pid}/jobs/{job_id}").json()
+            if polled["status"] in ("completed", "failed"):
+                final_job = polled
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["status"] == "completed", f"分析失败: {final_job}"
+
+        # 检查工程状态已自动带有 analysis、script 与 motion_summary
+        state = client.get(f"/api/projects/{pid}").json()
+        assert state["has_analysis"] is True
+        assert state["has_script"] is True
+        assert state["has_motion"] is True
+        assert state["motion_summary"]["fps"] == 60
+        assert state["motion_summary"]["num_frames"] >= 60
+
+        # 获取重采样波形峰值
+        wf = client.get(f"/api/projects/{pid}/waveform?buckets=120").json()
+        assert wf["num_buckets"] == 120
+        assert len(wf["mins"]) == 120
+
+        # 触发本地导演编排
+        direct = client.post(
+            f"/api/projects/{pid}/direct",
+            json={"mode": "local", "preset": "passionate_speech"},
+        )
+        assert direct.status_code == 200
+        direct_data = direct.json()
+        assert direct_data["script"]["style"]["preset"] == "passionate_speech"
+        assert direct_data["recompute_ms"] >= 0.0
+
+        # 未配置 LLM Key 时，LLM 编排应通过真实 DirectorService 优雅回退至本地基线
+        llm_fallback = client.post(
+            f"/api/projects/{pid}/direct",
+            json={"mode": "llm", "preset": "passionate_speech"},
+        )
+        assert llm_fallback.status_code == 200
+        assert llm_fallback.json()["fallback_reason"] is not None
+        assert llm_fallback.json()["motion_summary"]["num_frames"] >= 60
+
+        # 编辑剧本并秒级重算
+        script = direct_data["script"]
+        script["emotions"].append(
+            EmotionSpan(start=0.2, end=0.9, emotion=EmotionLabel.PLAYFUL, intensity=0.88).model_dump()
+        )
+        script["expressions"].append(
+            ExpressionEvent(time=0.3, expression="smile.exp3.json", active=True, fade_time=0.25).model_dump()
+        )
+        put_resp = client.put(f"/api/projects/{pid}/script", json=script)
+        assert put_resp.status_code == 200
+        assert put_resp.json()["motion_summary"]["expression_event_count"] >= 1
+
+        # 调整风格滑块（含真人随机感 randomness 与新种子）并重算
+        new_style = StyleControls(
+            preset="natural_speech",
+            amplitude=1.35,
+            energy=0.9,
+            groove=0.8,
+            blink_rate=1.2,
+            gaze_activity=1.1,
+            lipsync_gain=1.05,
+            smoothing=0.45,
+            randomness=0.85,
+            seed=2026,
+        )
+        style_resp = client.patch(f"/api/projects/{pid}/style", json=new_style.model_dump())
+        assert style_resp.status_code == 200
+        assert style_resp.json()["motion_summary"]["seed"] == 2026
+        assert style_resp.json()["script"]["style"]["randomness"] == 0.85
+
+        # 获取降采样关键参数曲线
+        curves_resp = client.get(
+            f"/api/projects/{pid}/curves?channels=mouth_open,head_x,body_z,eye_open_left&max_points=80"
+        )
+        assert curves_resp.status_code == 200
+        curves = curves_resp.json()
+        assert set(curves["channels"].keys()) == {"mouth_open", "head_x", "body_z", "eye_open_left"}
+        assert len(curves["times"]) <= 80
+        assert len(curves["channels"]["mouth_open"]) == len(curves["times"])
+
+
+def test_playback_controls_and_websocket_stream(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    wav_bytes = _make_wav_bytes(1.0)
+
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "同步播放测试", "mode": "speech"}).json()["project_id"]
+        client.post(f"/api/projects/{pid}/audio", files={"file": ("play.wav", wav_bytes, "audio/wav")})
+        job_id = client.post(f"/api/projects/{pid}/analyze").json()["job_id"]
+        for _ in range(100):
+            if client.get(f"/api/jobs/{job_id}").json()["status"] == "completed":
+                break
+            time.sleep(0.04)
+
+        with client.websocket_connect("/ws/events") as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "hello"
+            assert "vts_status" in hello["data"]
+            assert "playback_state" in hello["data"]
+
+            ws.send_json({"type": "ping"})
+            pong = ws.receive_json()
+            assert pong["type"] == "pong"
+
+            # 调整毫秒级 A/V 偏移与区间循环
+            settings_resp = client.patch(
+                "/api/playback/settings",
+                json={
+                    "av_offset_ms": -40.0,
+                    "is_looping": True,
+                    "loop_start": 0.1,
+                    "loop_end": 0.7,
+                    "countdown_seconds": 0.1,
+                },
+            )
+            assert settings_resp.status_code == 200
+            assert settings_resp.json()["av_offset_ms"] == -40.0
+            ev_settings = ws.receive_json()
+            assert ev_settings["type"] == "playback_state"
+            assert ev_settings["data"]["av_offset_ms"] == -40.0
+
+            # Seek 实时预览
+            seek_resp = client.post(
+                "/api/playback/seek",
+                json={"project_id": pid, "time_sec": 0.35, "preview_vts": True},
+            )
+            assert seek_resp.status_code == 200
+            assert abs(seek_resp.json()["current_time"] - 0.35) < 0.01
+            ev_seek = ws.receive_json()
+            assert ev_seek["type"] == "playback_state"
+
+            # 启动带预备拍倒计时的录制播放
+            play_resp = client.post(
+                "/api/playback/play",
+                json={
+                    "project_id": pid,
+                    "start_time": 0.1,
+                    "recording_mode": True,
+                    "countdown_seconds": 0.12,
+                },
+            )
+            assert play_resp.status_code == 200
+            assert play_resp.json()["state"] == "countdown"
+
+            # 暂停 -> 恢复 -> 停止
+            pause_resp = client.post("/api/playback/pause")
+            assert pause_resp.status_code == 200
+            assert pause_resp.json()["state"] == "paused"
+
+            resume_resp = client.post("/api/playback/resume")
+            assert resume_resp.status_code == 200
+            assert resume_resp.json()["state"] == "playing"
+
+            stop_resp = client.post("/api/playback/stop")
+            assert stop_resp.status_code == 200
+            assert stop_resp.json()["state"] == "stopped"
+            assert stop_resp.json()["current_time"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_vts_test_pulse_disconnected_graceful(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    res = await runtime.send_test_pulse("blink", duration_sec=0.3)
+    assert res.sent_to_vts is False
+    assert res.frames_sent >= 12
+    await asyncio.sleep(0)
