@@ -98,7 +98,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3600);
+    const durationMs = toast.kind === 'error' ? 8000 : 4200;
+    const t = window.setTimeout(() => setToast(null), durationMs);
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -309,7 +310,7 @@ export const App: React.FC = () => {
       setLastRecomputeMs(res.recompute_ms);
       await loadCurves(activeProjectId);
       if (res.fallback_reason) {
-        showToast(`已降级本地编排：${res.fallback_reason}`, 'info');
+        showToast(`LLM 编排已回退本地基线：${res.fallback_reason}`, 'error');
       } else {
         showToast(
           `${dirMode === 'llm' ? 'LLM 智能' : '本地'}导演编排完成（${Math.round(res.recompute_ms)}ms）`,
@@ -684,12 +685,14 @@ export const App: React.FC = () => {
         onSave={handleSaveConfig}
       />
 
-      {/* 右下角轻提示 Toast */}
+      {/* 右下角轻提示 Toast（支持点击关闭，长诊断信息完整展示） */}
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-lg border px-3.5 py-2 text-xs shadow-xl backdrop-blur ${
+          onClick={() => setToast(null)}
+          title="点击关闭提示"
+          className={`fixed bottom-4 right-4 z-50 max-w-lg cursor-pointer rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed shadow-xl backdrop-blur break-words ${
             toast.kind === 'error'
-              ? 'border-rose-500/60 bg-rose-950/90 text-rose-100'
+              ? 'border-rose-500/60 bg-rose-950/95 text-rose-100'
               : toast.kind === 'ok'
                 ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-100'
                 : 'border-sky-500/50 bg-slate-900/95 text-sky-100'

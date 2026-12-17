@@ -133,6 +133,13 @@ class DirectorService:
         """热更新运行时的 OpenAI 兼容 LLM 导演配置。"""
         self.llm_director.config = config
 
+    async def test_llm_connection(
+        self,
+        config_override: LLMDirectorConfig | None = None,
+    ) -> dict[str, Any]:
+        """测试当前或临时覆写的 OpenAI 兼容 LLM 后端连通性与响应延迟。"""
+        return await self.llm_director.test_connection(config_override=config_override)
+
     async def generate_script_with_metadata(
         self,
         analysis: AudioAnalysisResult,

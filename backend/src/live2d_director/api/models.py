@@ -57,8 +57,28 @@ class ConfigUpdateRequest(BaseModel):
     clear_llm_api_key: bool = False
     llm_base_url: str | None = None
     llm_model: str | None = None
-    llm_timeout_sec: float | None = Field(default=None, gt=1.0, le=300.0)
+    llm_timeout_sec: float | None = Field(default=None, ge=5.0, le=600.0)
     llm_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class LLMTestRequest(BaseModel):
+    """测试 OpenAI 兼容 LLM 连通性请求体（支持表单临时覆盖，不传 key 则复用本机已保存密钥）。"""
+
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+    llm_timeout_sec: float | None = Field(default=None, ge=5.0, le=600.0)
+
+
+class LLMTestResponse(BaseModel):
+    """LLM 连通性测试结果（绝不回显 API Key）。"""
+
+    ok: bool
+    latency_ms: float = 0.0
+    model: str = ""
+    base_url: str = ""
+    reply_preview: str = ""
+    error: str | None = None
 
 
 class StylePresetInfo(BaseModel):

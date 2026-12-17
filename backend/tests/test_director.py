@@ -10,7 +10,8 @@ from typing import Any
 
 import httpx
 import pytest
-from openai import APIConnectionError, APITimeoutError
+from openai import APIConnectionError, APIError, APITimeoutError
+from pydantic import ValidationError
 
 from live2d_director.director import (
     DirectorService,
@@ -658,4 +659,221 @@ async def test_director_service_integrates_real_motion_synthesizer() -> None:
     assert track.preset == script.style.preset
     assert track.seed == script.style.seed
     assert len(track.expression_events) == len(script.expressions)
+
+
+# ---------------------------------------------------------------------------
+# 5. 长音频中转站防超时、流式聚合、兼容降级重试与连通性测试 (#52)
+# ---------------------------------------------------------------------------
+
+
+class _MockAsyncStream:
+    """模拟 OpenAI AsyncStream，支持逐 chunk 产出与中途超时。"""
+
+    def __init__(self, pieces: list[str], *, delay_after_idx: int | None = None, delay_sec: float = 0.0) -> None:
+        self._pieces = pieces
+        self._delay_after_idx = delay_after_idx
+        self._delay_sec = delay_sec
+        self._idx = 0
+        self.closed = False
+
+    def __aiter__(self) -> _MockAsyncStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._idx >= len(self._pieces):
+            raise StopAsyncIteration
+        if self._delay_after_idx is not None and self._idx == self._delay_after_idx:
+            await asyncio.sleep(self._delay_sec)
+        piece = self._pieces[self._idx]
+        self._idx += 1
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=piece))]
+        )
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_llm_config_timeout_bounds_and_client_http_timeout() -> None:
+    default_cfg = LLMDirectorConfig()
+    assert default_cfg.timeout_sec == pytest.approx(120.0)
+
+    long_cfg = LLMDirectorConfig(timeout_sec=600.0, api_key="sk-test", base_url="https://relay.example/v1")
+    assert long_cfg.timeout_sec == pytest.approx(600.0)
+
+    with pytest.raises(ValidationError):
+        LLMDirectorConfig(timeout_sec=601.0)
+
+    director = LLMDirector(config=long_cfg)
+    client = director._build_client(long_cfg)
+    try:
+        assert client.max_retries == 0
+        assert client.timeout.connect == pytest.approx(15.0)  # type: ignore[union-attr]
+        assert client.timeout.read == pytest.approx(600.0)  # type: ignore[union-attr]
+        assert client.timeout.write == pytest.approx(30.0)  # type: ignore[union-attr]
+        assert client.timeout.pool == pytest.approx(15.0)  # type: ignore[union-attr]
+    finally:
+        await client.close()
+
+
+def test_build_director_messages_includes_compact_budget_and_long_song_sampling() -> None:
+    analysis = _make_singing_analysis()
+    # 模拟 254s 超长歌曲（60 句），确认均匀抽样覆盖末尾段落而非截断丢失
+    long_words = [
+        AlignedWord(text=f"第{i}句。", start=i * 4.0, end=i * 4.0 + 2.5, char_offset=i * 4)
+        for i in range(60)
+    ]
+    long_analysis = analysis.model_copy(update={"duration": 254.0, "words": long_words})
+
+    msgs = build_director_messages(long_analysis, capabilities=_make_capabilities())
+    sys_text = msgs[0]["content"]
+    user_text = msgs[1]["content"]
+
+    assert "8–24" in sys_text
+    assert "10–28" in sys_text
+    assert "6–20" in sys_text
+    assert "12 字" in sys_text
+    assert "第0句。" in user_text
+    assert "第59句。" in user_text
+
+
+@pytest.mark.asyncio
+async def test_llm_director_stream_aggregation_and_param_compat_fallback() -> None:
+    analysis = _make_speech_analysis()
+    caps = _make_capabilities()
+
+    payload_json = json.dumps(
+        {
+            "summary": "流式编排完成",
+            "style": {"preset": "natural_speech", "seed": 42},
+            "emotions": [{"start": 0.0, "end": 6.0, "emotion": "happy", "intensity": 0.8, "reason": "轻松"}],
+            "gestures": [{"start": 0.2, "end": 1.0, "intent": "nod_emphasis", "intensity": 0.8, "note": "点头"}],
+            "gaze": [{"start": 0.0, "end": 6.0, "target": "camera", "strength": 0.9}],
+            "expressions": [{"time": 0.2, "expression": "smile.exp3.json", "active": True, "fade_time": 0.2}],
+            "hotkeys": [],
+        },
+        ensure_ascii=False,
+    )
+    pieces = [payload_json[i : i + 24] for i in range(0, len(payload_json), 24)]
+    req = httpx.Request("POST", "https://relay.example/v1/chat/completions")
+
+    def _compat_handler(kwargs: dict[str, Any]) -> Any:
+        # 模拟中转站/推理模型先拒绝 response_format，再拒绝 temperature，最后正常返回流式响应
+        if "response_format" in kwargs:
+            raise APIError("unsupported parameter: response_format json_object", request=req, body=None)
+        if "temperature" in kwargs:
+            raise APIError("temperature is not supported for this model", request=req, body=None)
+        assert kwargs.get("stream") is True
+        return _MockAsyncStream(pieces)
+
+    mock_client = _MockOpenAIClient(_compat_handler)
+    director = LLMDirector(
+        config=LLMDirectorConfig(
+            enabled=True,
+            api_key="sk-test",
+            base_url="https://relay.example/v1",
+            model="gpt-6.3-astra",
+            timeout_sec=10.0,
+        ),
+        client=mock_client,
+    )
+
+    result = await director.direct(analysis, capabilities=caps)
+    assert result.metadata.effective_source == "llm"
+    assert result.metadata.fallback_used is False
+    assert result.script.summary == "流式编排完成"
+    assert len(mock_client.calls) == 3
+    assert "response_format" not in mock_client.calls[-1]
+    assert "temperature" not in mock_client.calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_llm_director_stream_timeout_reports_rich_non_empty_diagnostics() -> None:
+    analysis = _make_speech_analysis()
+    caps = _make_capabilities()
+
+    # 收到前两个 chunk（共 11 字符）后阻塞超时
+    slow_stream = _MockAsyncStream(["{\"summary\":", "\"partial"], delay_after_idx=1, delay_sec=2.0)
+    mock_client = _MockOpenAIClient(lambda _kw: slow_stream)
+
+    director = LLMDirector(
+        config=LLMDirectorConfig(
+            enabled=True,
+            api_key="sk-test",
+            base_url="https://relay.example/v1",
+            model="gpt-6.3-astra",
+            timeout_sec=0.6,
+        ),
+        client=mock_client,
+    )
+
+    result = await director.direct(analysis, capabilities=caps)
+    assert result.metadata.fallback_used is True
+    assert result.metadata.effective_source == "local"
+    reason = result.metadata.fallback_reason or ""
+    assert reason.startswith("timeout:")
+    assert "gpt-6.3-astra" in reason
+    assert "https://relay.example/v1" in reason
+    assert "收到 11 字符" in reason
+    assert "测试连通性" in reason
+    assert slow_stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_llm_director_test_connection_success_and_error_cases() -> None:
+    # 1. 成功（流式响应）
+    ok_client = _MockOpenAIClient(lambda _kw: _MockAsyncStream(["O", "K"]))
+    director = LLMDirector(
+        config=LLMDirectorConfig(
+            enabled=True,
+            api_key="sk-test",
+            base_url="https://relay.example/v1",
+            model="gpt-6.3-astra",
+            timeout_sec=15.0,
+        ),
+        client=ok_client,
+    )
+    res_ok = await director.test_connection()
+    assert res_ok["ok"] is True
+    assert res_ok["reply_preview"] == "OK"
+    assert res_ok["model"] == "gpt-6.3-astra"
+    assert res_ok["base_url"] == "https://relay.example/v1"
+    assert res_ok["latency_ms"] >= 0.0
+    assert res_ok["error"] is None
+
+    # 2. 通过 DirectorService 透传调用
+    service = DirectorService(llm_director=director)
+    res_via_service = await service.test_llm_connection()
+    assert res_via_service["ok"] is True
+
+    # 3. 未配置 API Key（远程地址）
+    no_key_director = LLMDirector(
+        config=LLMDirectorConfig(enabled=True, api_key=None, base_url="https://api.openai.com/v1")
+    )
+    res_no_key = await no_key_director.test_connection()
+    assert res_no_key["ok"] is False
+    assert res_no_key["error"]
+    assert "API Key" in res_no_key["error"]
+
+    # 4. 超时返回清晰非空错误
+    async def _hang(_kw: dict[str, Any]) -> Any:
+        await asyncio.sleep(2.0)
+
+    slow_director = LLMDirector(
+        config=LLMDirectorConfig(
+            enabled=True,
+            api_key="sk-test",
+            base_url="https://relay.example/v1",
+            model="gpt-6.3-astra",
+            timeout_sec=0.6,
+        ),
+        client=_MockOpenAIClient(_hang),
+    )
+    res_timeout = await slow_director.test_connection()
+    assert res_timeout["ok"] is False
+    assert res_timeout["error"]
+    assert "gpt-6.3-astra" in res_timeout["error"]
+    assert "收到 0 字符" in res_timeout["error"]
+
 

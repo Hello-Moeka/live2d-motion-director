@@ -52,7 +52,7 @@
 
 ### 4. 本地 + LLM 混合导演编排
 - **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，离线即可生成完整 `PerformanceScript`。
-- **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 等任意 OpenAI 协议接口，向 LLM 注入对齐台本、段落摘要与当前模型真实表情/热键白名单；API Key 未配置、超时或返回校验失败时自动优雅降级回退本地基线。
+- **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 及第三方中转站，默认优先采用 `stream=True` 流式保活聚合（有效规避长音频/中转站 30–60s 断连，默认超时 `120s`，最高支持 `600s`），自动向 LLM 注入对齐台本、紧凑输出预算与当前模型真实表情/热键白名单；内置弹窗一键「测试连通性」测速，API Key 未配置、超时或返回校验失败时输出明确诊断并自动优雅降级回退本地基线。
 
 ### 5. 双模式 VTS 驱动与本地 Web 可视化工作台
 - **双模式自适应驱动**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」，内置 0.15s 保活心跳（防止 VTS 1 秒无注入交还控制权）与 0.45s 平滑归位。
@@ -166,6 +166,7 @@ npm install
 | `LIVE2D_DIRECTOR_LLM_API_KEY` | *(空，服务端敏感)* | OpenAI 兼容 API Key（API 仅返回脱敏掩码，不回显明文） |
 | `LIVE2D_DIRECTOR_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址（可填 DeepSeek / Ollama 等） |
 | `LIVE2D_DIRECTOR_LLM_MODEL` | `gpt-4o-mini` | 导演编排使用的 LLM 模型名 |
+| `LIVE2D_DIRECTOR_LLM_TIMEOUT_SEC` | `120.0` | LLM 请求超时时间（秒，范围 `1 ~ 600`，长歌曲或中转站建议 `120 ~ 240`） |
 | `LIVE2D_DIRECTOR_WHISPER_MODEL_SIZE` | `medium` | `faster-whisper` 模型规格 |
 | `LIVE2D_DIRECTOR_WHISPER_DEVICE` | `auto` | ASR 推理设备（`auto` / `cuda` / `cpu`） |
 | `LIVE2D_DIRECTOR_API_HOST` | `127.0.0.1` | FastAPI 监听地址 |
@@ -176,7 +177,7 @@ npm install
 <details>
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
-- **系统与配置**：`GET /api/health`（返回 7 项 `engines` 接线状态与 `capabilities`: `asr_available` / `cuda_available` / `demucs_available` / `sounddevice_available`）、`GET / PUT /api/config`、`GET /api/presets`
+- **系统与配置**：`GET /api/health`（返回 7 项 `engines` 接线状态与 `capabilities`: `asr_available` / `cuda_available` / `demucs_available` / `sounddevice_available`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/presets`
 - **VTS 控制与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek}`、`PATCH /api/playback/settings`、`WS /ws/events`

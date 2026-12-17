@@ -304,6 +304,15 @@ export interface PublicConfig {
   whisper_device: string;
 }
 
+export interface LLMTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  base_url: string;
+  reply_preview: string;
+  error: string | null;
+}
+
 export interface StylePresetInfo {
   id: string;
   name: string;

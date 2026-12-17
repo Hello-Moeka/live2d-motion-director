@@ -2,6 +2,7 @@ import type {
   AudioMode,
   HealthStatus,
   JobProgress,
+  LLMTestResponse,
   ParameterBindingCheckItem,
   PerformanceScript,
   PlaybackState,
@@ -44,6 +45,16 @@ export const api = {
   updateConfig: (payload: Record<string, unknown>) =>
     requestJson<PublicConfig>('/api/config', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testLlmConnection: (payload: {
+    llm_base_url?: string;
+    llm_model?: string;
+    llm_api_key?: string;
+    llm_timeout_sec?: number;
+  }) =>
+    requestJson<LLMTestResponse>('/api/config/test-llm', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   getPresets: () => requestJson<StylePresetInfo[]>('/api/presets'),

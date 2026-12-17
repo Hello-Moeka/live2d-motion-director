@@ -23,15 +23,15 @@ See: [.planning/PROJECT.md](file:///e:/OpenCode/Live2D仿真驱动/.planning/PRO
 Phase: 5 of 5 (本地 Web 工作台、音画同步录制与文档完善)
 Plan: 4 of 4 in current phase
 Status: Completed (100%)
-Last activity: 2026-12-17 — 完成 v1.0 全栈交付及 RTX 3090 本地 CUDA 扩展部署（`faster-whisper` + `demucs` + `torch 2.6+cu126` + `sounddevice`）与纯音频优先（Audio-First）无台本体验优化
+Last activity: 2026-12-17 — 完成长音频 LLM 流式防超时（默认 `120s` / 上限 `600s`、`stream=True` 保活、紧凑输出预算、清晰诊断）与 `POST /api/config/test-llm` 连通性测速优化
 
 Progress: [██████████] 100%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 16 / 16 (+ RTX 3090 CUDA & Audio-First 增量升级)
-- Verification summary: `uv run --no-sync pytest -v` **121 passed (14.78s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings, RTX 3090 真实 GPU 端到端实测通过
+- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时增量升级)
+- Verification summary: `uv run --no-sync pytest -v` **127 passed (21.30s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
 
 **By Phase:**
 
@@ -40,8 +40,8 @@ Progress: [██████████] 100%
 | 1. 项目脚手架与 VTS 双模式通讯驱动 | 3/3 | Complete | `test_schemas` + `test_vts_*` 31 passed |
 | 2. 音频处理、人声分离与台本强对齐 | 3/3 | Complete | `test_audio_*` 24 passed + RTX 3090 CUDA `faster-whisper` & 进程内 `demucs` 实测通过 |
 | 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 28 passed（含 6 项随机性机理） |
-| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 23 passed |
-| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 8 + `test_api` 7 + 纯音频优先 UI + `start.ps1` + 文档 |
+| 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 28 passed（含流式保活、降级重试与连通性测试） |
+| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 8 + `test_api` 8 + 纯音频优先 UI + LLM 测速弹窗 + 文档 |
 
 ## Accumulated Context
 
@@ -74,5 +74,5 @@ None.
 ## Session Continuity
 
 Last session: 2026-12-17
-Stopped at: 完成 RTX 3090 CUDA 音频扩展部署、纯音频优先无台本优化、文档同步与最终 Git 提交
+Stopped at: 完成长音频 LLM 流式保活防超时、连通性测速优化、文档同步与 Git 提交
 Resume file: None

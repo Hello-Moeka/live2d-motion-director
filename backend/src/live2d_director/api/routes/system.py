@@ -7,6 +7,8 @@ from fastapi import APIRouter, Request
 from live2d_director.api.models import (
     ConfigUpdateRequest,
     HealthResponse,
+    LLMTestRequest,
+    LLMTestResponse,
     PublicConfigResponse,
     StylePresetInfo,
 )
@@ -32,6 +34,14 @@ async def get_config(request: Request) -> PublicConfigResponse:
 @router.put("/config", response_model=PublicConfigResponse)
 async def update_config(body: ConfigUpdateRequest, request: Request) -> PublicConfigResponse:
     return await _runtime(request).update_config(body)
+
+
+@router.post("/config/test-llm", response_model=LLMTestResponse)
+async def test_llm_connection(
+    request: Request,
+    body: LLMTestRequest | None = None,
+) -> LLMTestResponse:
+    return await _runtime(request).test_llm_connection(body)
 
 
 @router.get("/presets", response_model=list[StylePresetInfo])

@@ -28,6 +28,8 @@ from live2d_director.api.events import EventHub
 from live2d_director.api.models import (
     ConfigUpdateRequest,
     HealthResponse,
+    LLMTestRequest,
+    LLMTestResponse,
     PlaybackPlayRequest,
     PlaybackSeekRequest,
     PlaybackSettingsRequest,
@@ -462,6 +464,80 @@ class DirectorRuntime:
                 await self.hub.broadcast("vts_status", self._vts_status.model_dump(mode="json"))
 
         return self.get_public_config()
+
+    async def test_llm_connection(self, req: LLMTestRequest | None = None) -> LLMTestResponse:
+        """测试 OpenAI 兼容 LLM 连通性与响应延迟（不泄露明文密钥）。"""
+        payload = req or LLMTestRequest()
+        base_url = (payload.llm_base_url or self.settings.llm_base_url).strip()
+        model = (payload.llm_model or self.settings.llm_model).strip()
+        timeout_sec = float(
+            payload.llm_timeout_sec
+            if payload.llm_timeout_sec is not None
+            else self.settings.llm_timeout_sec
+        )
+        api_key = (
+            payload.llm_api_key.strip()
+            if (payload.llm_api_key is not None and payload.llm_api_key.strip())
+            else self.settings.llm_api_key
+        )
+
+        if not api_key:
+            return LLMTestResponse(
+                ok=False,
+                latency_ms=0.0,
+                model=model,
+                base_url=base_url,
+                reply_preview="",
+                error="尚未配置 LLM API Key（请填写后测试或先保存密钥）",
+            )
+
+        LLMDirector = _try_import_attr("live2d_director.director.llm_director", "LLMDirector")
+        LLMDirectorConfig = _try_import_attr("live2d_director.director.llm_director", "LLMDirectorConfig")
+        if LLMDirector is None or LLMDirectorConfig is None:
+            return LLMTestResponse(
+                ok=False,
+                latency_ms=0.0,
+                model=model,
+                base_url=base_url,
+                reply_preview="",
+                error="LLM 导演模块尚未就绪",
+            )
+
+        cfg = LLMDirectorConfig(
+            enabled=True,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            timeout_sec=timeout_sec,
+            temperature=self.settings.llm_temperature,
+        )
+        director = LLMDirector(config=cfg)
+        test_fn = getattr(director, "test_connection", None)
+        if not callable(test_fn):
+            return LLMTestResponse(
+                ok=False,
+                latency_ms=0.0,
+                model=model,
+                base_url=base_url,
+                reply_preview="",
+                error="当前 LLMDirector 尚未提供 test_connection 方法",
+            )
+
+        result = test_fn(config_override=cfg)
+        if inspect.isawaitable(result):
+            result = await result
+        if isinstance(result, LLMTestResponse):
+            return result
+        if isinstance(result, dict):
+            return LLMTestResponse(
+                ok=bool(result.get("ok", False)),
+                latency_ms=float(result.get("latency_ms", 0.0) or 0.0),
+                model=str(result.get("model") or model),
+                base_url=str(result.get("base_url") or base_url),
+                reply_preview=str(result.get("reply_preview") or ""),
+                error=str(result["error"]) if result.get("error") else None,
+            )
+        return LLMTestResponse.model_validate(result)
 
     async def shutdown(self) -> None:
         """应用退出时优雅释放后台任务、播放器与 VTS 连接。"""

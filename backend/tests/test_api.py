@@ -436,3 +436,86 @@ def test_audio_first_zero_script_analyze_message(tmp_path: Path) -> None:
         assert final_job["status"] == "completed", f"纯音频分析失败: {final_job}"
         msg = final_job["message"]
         assert ("纯声学分析完成" in msg) or ("ASR 自动识别" in msg)
+
+
+def test_config_timeout_range_and_test_llm_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 llm_timeout_sec 默认 120s、放宽至 600s 及 POST /api/config/test-llm 密钥复用与脱敏。"""
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        cfg = client.get("/api/config").json()
+        assert cfg["llm_timeout_sec"] == 120.0
+
+        # 支持 240s / 600s，超出 600s 返回 422
+        assert client.put("/api/config", json={"llm_timeout_sec": 240.0}).json()["llm_timeout_sec"] == 240.0
+        assert client.put("/api/config", json={"llm_timeout_sec": 600.0}).status_code == 200
+        assert client.put("/api/config", json={"llm_timeout_sec": 601.0}).status_code == 422
+
+        # 未配置 API Key 时给出清晰中文错误
+        no_key = client.post("/api/config/test-llm", json={})
+        assert no_key.status_code == 200
+        assert no_key.json()["ok"] is False
+        assert "API Key" in (no_key.json()["error"] or "")
+
+        # 保存密钥后，不传 llm_api_key 自动复用已保存密钥，且响应中绝不泄露明文
+        saved_secret = "sk-relay-saved-secret-abcdef1234"
+        assert client.put(
+            "/api/config",
+            json={
+                "llm_api_key": saved_secret,
+                "llm_base_url": "https://relay.example.com/v1",
+                "llm_model": "gpt-6.3-astra",
+            },
+        ).status_code == 200
+
+        from live2d_director.director import llm_director as llm_mod
+
+        captured: dict[str, object] = {}
+
+        async def fake_test_connection(self, config_override=None):
+            eff = config_override or self.config
+            captured["api_key"] = eff.api_key
+            captured["base_url"] = eff.base_url
+            captured["model"] = eff.model
+            captured["timeout_sec"] = eff.timeout_sec
+            return {
+                "ok": True,
+                "latency_ms": 182.5,
+                "model": eff.model,
+                "base_url": eff.base_url,
+                "reply_preview": "OK",
+                "error": None,
+            }
+
+        monkeypatch.setattr(llm_mod.LLMDirector, "test_connection", fake_test_connection, raising=False)
+
+        res = client.post(
+            "/api/config/test-llm",
+            json={"llm_timeout_sec": 180.0},
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["ok"] is True
+        assert data["latency_ms"] == 182.5
+        assert data["model"] == "gpt-6.3-astra"
+        assert data["reply_preview"] == "OK"
+        assert saved_secret not in res.text
+        assert captured["api_key"] == saved_secret
+        assert captured["timeout_sec"] == 180.0
+
+    # 真实调用未 monkeypatch 的 LLMDirector.test_connection（指向不可达本机端口，验证真实链路不抛 500 且返回清晰诊断）
+    monkeypatch.undo()
+    with TestClient(app) as client:
+        real_err = client.post(
+            "/api/config/test-llm",
+            json={
+                "llm_base_url": "http://127.0.0.1:1/v1",
+                "llm_model": "gpt-6.3-astra",
+                "llm_timeout_sec": 5.0,
+            },
+        )
+        assert real_err.status_code == 200
+        err_data = real_err.json()
+        assert err_data["ok"] is False
+        assert err_data["model"] == "gpt-6.3-astra"
+        assert err_data["error"]
+        assert saved_secret not in real_err.text

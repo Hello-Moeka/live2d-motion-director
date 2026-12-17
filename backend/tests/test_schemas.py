@@ -46,10 +46,14 @@ def test_package_version_and_settings_defaults(tmp_settings: AppSettings) -> Non
     assert __version__ == "0.1.0"
     assert tmp_settings.vts_ws_url == "ws://127.0.0.1:8001"
     assert tmp_settings.fps == 60
+    assert tmp_settings.llm_timeout_sec == pytest.approx(120.0)
     assert tmp_settings.vts_default_mode is VTSDriverMode.STANDARD
     assert tmp_settings.projects_dir.exists()
     assert tmp_settings.cache_dir.exists()
     assert tmp_settings.resolved_token_path.parent.exists()
+
+    with pytest.raises(ValidationError):
+        AppSettings(llm_timeout_sec=601.0)
 
 
 def test_settings_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

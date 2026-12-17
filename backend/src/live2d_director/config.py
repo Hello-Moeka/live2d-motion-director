@@ -73,7 +73,9 @@ class AppSettings(BaseSettings):
         default="https://api.openai.com/v1", description="OpenAI 兼容接口 Base URL"
     )
     llm_model: str = Field(default="gpt-4o-mini", description="LLM 导演模型名称")
-    llm_timeout_sec: float = Field(default=30.0, gt=1.0, description="LLM 请求超时时间（秒）")
+    llm_timeout_sec: float = Field(
+        default=120.0, gt=1.0, le=600.0, description="LLM 请求超时时间（秒）"
+    )
     llm_temperature: float = Field(default=0.4, ge=0.0, le=2.0, description="LLM 采样温度")
 
     # 音频分析与语音对齐配置

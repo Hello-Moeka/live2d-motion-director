@@ -2,23 +2,33 @@
 
 核心保障：
 - 自动构造精炼结构化导演 Prompt：注入分句对齐台本/歌词、音乐段落与能量/音高摘要、
-  当前 VTS 模型真实可用的 `.exp3.json` 表情与 Hotkey 白名单，严禁 LLM 编造不存在的表情名。
-- 支持 JSON Mode / Structured Output 解析，经 Pydantic v2 严格校验后执行时间边界裁剪、
-  重叠清理与能力白名单硬过滤。
+  当前 VTS 模型真实可用的 `.exp3.json` 表情与 Hotkey 白名单，严禁 LLM 编造不存在的表情名，
+  并对长音频设置紧凑输出预算以加速生成与避免截断。
+- 默认采用流式接收（``stream=True``）持续保活聚合内容，显式禁用 SDK 内部静默重试
+  （``max_retries=0``）并配置细粒度 ``openai.Timeout``，防止第三方中转站/网关在长音频编排时断连；
+  同时兼容非流式响应与不兼容 ``response_format`` / ``temperature`` / ``stream`` 的服务端自动降级。
 - 当 API Key 未配置、请求超时、网络/API 异常或输出校验失败时，自动优雅降级回退至
-  ``LocalDirector``，并在 ``DirectorMetadata`` 中完整记录降级原因与耗时。
+  ``LocalDirector``，并在 ``DirectorMetadata`` 中完整记录清晰诊断信息与耗时。
+- 提供 ``LLMDirector.test_connection(...)`` 极简连通性探活接口，便于前端配置页一键测速排障。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import time
 from typing import Any, Literal
 
-from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AsyncOpenAI,
+)
+from openai import Timeout as OpenAITimeout
 from pydantic import BaseModel, Field, ValidationError
 
 from live2d_director.config import AppSettings
@@ -70,7 +80,7 @@ class LLMDirectorConfig(BaseModel):
     api_key: str | None = Field(default=None)
     base_url: str = Field(default="https://api.openai.com/v1")
     model: str = Field(default="gpt-4o-mini")
-    timeout_sec: float = Field(default=30.0, gt=0.5)
+    timeout_sec: float = Field(default=120.0, gt=0.5, le=600.0)
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
 
     @classmethod
@@ -115,8 +125,58 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _content_to_text(content: Any) -> str:
+    """将 OpenAI 字符串或分段 list[dict] 内容统一提取为纯文本。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+            else:
+                txt = getattr(item, "text", None)
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _extract_stream_chunk_text(chunk: Any) -> str:
+    """从流式 ChatCompletionChunk 中提取增量文本。"""
+    choices = chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
+    if not choices:
+        return ""
+    first = choices[0]
+    delta = first.get("delta") if isinstance(first, dict) else getattr(first, "delta", None)
+    if delta is None:
+        return ""
+    content = delta.get("content") if isinstance(delta, dict) else getattr(delta, "content", None)
+    if content is None:
+        content = delta.get("text") if isinstance(delta, dict) else getattr(delta, "text", None)
+    return _content_to_text(content)
+
+
+def _extract_completion_text(response: Any) -> str:
+    """从非流式 ChatCompletion 响应中提取完整文本。"""
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if not choices:
+        raise ValueError("LLM 响应缺少 choices")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
+    content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+    text = _content_to_text(content)
+    if not text.strip():
+        raise ValueError("LLM 响应 message.content 为空")
+    return text
+
+
 def _build_phrase_lines(analysis: AudioAnalysisResult, max_lines: int = 40) -> list[str]:
-    """将词级对齐台本聚合成精炼的带时间戳分句摘要。"""
+    """将词级对齐台本聚合成精炼的带时间戳分句摘要（超长歌曲按全曲均匀采样）。"""
     if not analysis.words:
         if analysis.cleaned_script.strip():
             return [f"[0.00s-{analysis.duration:.2f}s] {analysis.cleaned_script.strip()[:240]}"]
@@ -144,7 +204,12 @@ def _build_phrase_lines(analysis: AudioAnalysisResult, max_lines: int = 40) -> l
         lines.append(f"[{seg_start:.2f}s-{seg_end:.2f}s] {''.join(buf).strip()}")
 
     if len(lines) > max_lines:
-        lines = lines[:max_lines] + [f"...(共 {len(lines)} 句，已截断摘要)"]
+        total = len(lines)
+        # 按全曲均匀抽样，保留首尾句，避免长歌后半段（副歌/尾奏）被截断
+        indices = sorted({round(i * (total - 1) / (max_lines - 1)) for i in range(max_lines)})
+        sampled = [lines[i] for i in indices]
+        sampled.append(f"...(全曲共 {total} 句，已均匀抽样 {len(indices)} 句覆盖全时段)")
+        return sampled
     return lines
 
 
@@ -234,7 +299,7 @@ def build_director_messages(
         "你是资深虚拟主播 Live2D 表演导演。你的职责是根据音频分析、对齐台本/歌词、音乐段落与模型能力，"
         "编排富有生理自然感、情绪层次与镜头交流感的 JSON 表演剧本（PerformanceScript）。\n"
         "严格约束：\n"
-        "1. 仅输出合法 JSON 对象，不要包含额外解释文本。\n"
+        "1. 仅输出合法紧凑 JSON 对象，不要包含额外解释文本或多余空白。\n"
         f"2. emotion 必须取自: {valid_emotions}\n"
         f"3. gesture intent 必须取自: {valid_gestures}\n"
         f"4. gaze target 必须取自: {valid_gaze}\n"
@@ -242,15 +307,18 @@ def build_director_messages(
         "6. 【极其重要】expressions 只能使用白名单中真实存在的 file 字符串；严禁编造不在白名单中的 .exp3.json！"
         "若白名单为空，expressions 必须返回空数组 []。激活表情后请配对给出 active=false 的淡出关闭事件。\n"
         "7. 【极其重要】hotkeys 只能使用白名单中真实存在的 hotkey_id；若白名单为空则返回 []。\n"
-        "8. 输出 JSON 结构：\n"
+        "8. 【紧凑输出预算】为加速长音频编排并防止 JSON 截断，请保持精炼："
+        "情绪 emotions 8–24 段、关键动作 gestures 10–28 个、视线 gaze 6–20 段，"
+        "每条 reason/note 简短不超过 12 字。\n"
+        "9. 输出 JSON 结构：\n"
         "{\n"
         '  "summary": "中文简短导演构思",\n'
         '  "style": {"preset": "natural_speech|passionate_speech|energetic_singing|ballad_singing", '
         '"amplitude": 1.0, "energy": 0.7, "groove": 0.7, "blink_rate": 1.0, '
         '"gaze_activity": 0.7, "lipsync_gain": 1.0, "smoothing": 0.5, "randomness": 0.5, "seed": 42},\n'
-        '  "emotions": [{"start": 0.0, "end": 2.0, "emotion": "happy", "intensity": 0.8, "reason": "..."}],\n'
+        '  "emotions": [{"start": 0.0, "end": 2.0, "emotion": "happy", "intensity": 0.8, "reason": "开场问候"}],\n'
         '  "gestures": [{"start": 0.2, "end": 0.9, "intent": "nod_emphasis", '
-        '"intensity": 0.8, "direction": 0.0, "note": "..."}],\n'
+        '"intensity": 0.8, "direction": 0.0, "note": "强调点头"}],\n'
         '  "gaze": [{"start": 0.0, "end": 2.0, "target": "camera", "strength": 0.85}],\n'
         '  "expressions": [{"time": 0.2, "expression": "smile.exp3.json", "active": true, "fade_time": 0.25}],\n'
         '  "hotkeys": [{"time": 0.5, "hotkey_id": "...", "label": "..."}]\n'
@@ -280,12 +348,36 @@ def build_director_messages(
 
     user_prompt = (
         "请基于以下结构化素材生成完整 PerformanceScript JSON：\n"
-        f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
+        f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
     )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
+
+
+def _format_timeout_detail(
+    cfg: LLMDirectorConfig,
+    elapsed_sec: float,
+    received_chars: int,
+) -> str:
+    return (
+        f"请求模型 {cfg.model} ({cfg.base_url}) 超时"
+        f"（设定 {cfg.timeout_sec:.1f}s，已等待 {elapsed_sec:.1f}s，收到 {received_chars} 字符），"
+        "建议增大超时或点击测试连通性"
+    )
+
+
+def _format_exception_detail(exc: Exception) -> str:
+    raw = str(exc).strip()
+    status_code = getattr(exc, "status_code", None)
+    if raw and status_code is not None and str(status_code) not in raw:
+        return f"HTTP {status_code}: {raw}"
+    if raw:
+        return raw
+    if status_code is not None:
+        return f"HTTP {status_code} ({type(exc).__name__})"
+    return type(exc).__name__
 
 
 class LLMDirector:
@@ -322,6 +414,83 @@ class LLMDirector:
         if not has_key and not _is_local_base_url(cfg.base_url):
             return False, "api_key_missing"
         return True, None
+
+    async def test_connection(
+        self,
+        config_override: LLMDirectorConfig | None = None,
+    ) -> dict[str, Any]:
+        """发送极简请求测试当前 OpenAI 兼容后端的真实连通性与响应延迟。"""
+        cfg = config_override or self.config
+        t0 = time.perf_counter()
+
+        if self._injected_client is None:
+            has_key = bool(cfg.api_key and cfg.api_key.strip())
+            if not has_key and not _is_local_base_url(cfg.base_url):
+                return {
+                    "ok": False,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "model": cfg.model,
+                    "base_url": cfg.base_url,
+                    "reply_preview": "",
+                    "error": "未配置 API Key（远程 OpenAI 兼容接口需要提供有效的 API Key）",
+                }
+
+        progress = {"chars": 0}
+        messages = [{"role": "user", "content": "Reply with OK"}]
+        try:
+            raw_reply = await self._call_chat_completion(
+                messages,
+                cfg,
+                json_mode=False,
+                max_tokens=16,
+                progress=progress,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            preview = raw_reply.strip()[:120]
+            return {
+                "ok": True,
+                "latency_ms": elapsed_ms,
+                "model": cfg.model,
+                "base_url": cfg.base_url,
+                "reply_preview": preview,
+                "error": None,
+            }
+        except (TimeoutError, APITimeoutError):
+            elapsed_sec = time.perf_counter() - t0
+            detail = _format_timeout_detail(cfg, elapsed_sec, progress["chars"])
+            logger.warning("LLM 连通性测试超时: %s", detail)
+            return {
+                "ok": False,
+                "latency_ms": round(elapsed_sec * 1000.0, 2),
+                "model": cfg.model,
+                "base_url": cfg.base_url,
+                "reply_preview": "",
+                "error": detail,
+            }
+        except (APIConnectionError, APIError) as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            detail = f"调用 {cfg.model} ({cfg.base_url}) 失败: {_format_exception_detail(exc)}"
+            logger.warning("LLM 连通性测试 API 异常: %s", detail)
+            return {
+                "ok": False,
+                "latency_ms": elapsed_ms,
+                "model": cfg.model,
+                "base_url": cfg.base_url,
+                "reply_preview": "",
+                "error": detail,
+            }
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            detail = f"连通性测试异常（{type(exc).__name__}）: {_format_exception_detail(exc)}"
+            logger.warning("LLM 连通性测试未预期异常: %s", detail)
+            return {
+                "ok": False,
+                "latency_ms": elapsed_ms,
+                "model": cfg.model,
+                "base_url": cfg.base_url,
+                "reply_preview": "",
+                "error": detail,
+            }
 
     async def direct(
         self,
@@ -373,17 +542,27 @@ class LLMDirector:
             user_instruction=user_instruction,
         )
 
+        progress = {"chars": 0}
         try:
-            raw_content = await self._call_chat_completion(messages, cfg)
-        except (TimeoutError, APITimeoutError) as exc:
-            logger.warning("LLM 导演请求超时，已自动回退本地基线: %s", exc)
-            return _fallback(f"timeout: {exc}")
+            raw_content = await self._call_chat_completion(
+                messages,
+                cfg,
+                json_mode=True,
+                progress=progress,
+            )
+        except (TimeoutError, APITimeoutError):
+            elapsed_sec = time.perf_counter() - t0
+            detail = _format_timeout_detail(cfg, elapsed_sec, progress["chars"])
+            logger.warning("LLM 导演请求超时，已自动回退本地基线: %s", detail)
+            return _fallback(f"timeout: {detail}")
         except (APIConnectionError, APIError) as exc:
-            logger.warning("LLM 导演 API/网络异常，已自动回退本地基线: %s", exc)
-            return _fallback(f"api_error: {exc}")
+            detail = f"调用 {cfg.model} ({cfg.base_url}) 失败: {_format_exception_detail(exc)}"
+            logger.warning("LLM 导演 API/网络异常，已自动回退本地基线: %s", detail)
+            return _fallback(f"api_error: {detail}")
         except Exception as exc:
-            logger.warning("LLM 导演调用发生未预期异常，已自动回退本地基线: %s", exc)
-            return _fallback(f"unexpected_error: {type(exc).__name__}: {exc}")
+            detail = _format_exception_detail(exc)
+            logger.warning("LLM 导演调用发生未预期异常，已自动回退本地基线: %s: %s", type(exc).__name__, detail)
+            return _fallback(f"unexpected_error: {type(exc).__name__}: {detail}")
 
         try:
             parsed_dict = _extract_json_payload(raw_content)
@@ -393,8 +572,9 @@ class LLMDirector:
                 style_override=style_override,
             )
         except (json.JSONDecodeError, ValueError, ValidationError) as exc:
-            logger.warning("LLM 导演输出解析/Pydantic 校验失败，已自动回退本地基线: %s", exc)
-            return _fallback(f"validation_error: {exc}")
+            detail = _format_exception_detail(exc)
+            logger.warning("LLM 导演输出解析/Pydantic 校验失败，已自动回退本地基线: %s", detail)
+            return _fallback(f"validation_error: {detail}")
 
         # 严格执行时间裁剪、重叠清理与当前模型 .exp3.json / Hotkey 白名单过滤
         sanitized, dropped_exprs, dropped_hotkeys = sanitize_performance_script(
@@ -427,52 +607,136 @@ class LLMDirector:
             ),
         )
 
+    def _build_client(self, cfg: LLMDirectorConfig) -> AsyncOpenAI:
+        http_timeout = OpenAITimeout(
+            connect=15.0,
+            read=cfg.timeout_sec,
+            write=30.0,
+            pool=15.0,
+        )
+        return AsyncOpenAI(
+            api_key=(cfg.api_key or "ollama").strip(),
+            base_url=cfg.base_url,
+            timeout=http_timeout,
+            max_retries=0,
+        )
+
     async def _call_chat_completion(
         self,
         messages: list[dict[str, str]],
         cfg: LLMDirectorConfig,
+        *,
+        json_mode: bool = True,
+        max_tokens: int | None = None,
+        progress: dict[str, int] | None = None,
     ) -> str:
         owns_client = self._injected_client is None
-        client = self._injected_client or AsyncOpenAI(
-            api_key=(cfg.api_key or "ollama").strip(),
-            base_url=cfg.base_url,
-            timeout=cfg.timeout_sec,
-        )
-        try:
-            kwargs: dict[str, Any] = {
-                "model": cfg.model,
-                "messages": messages,
-                "temperature": cfg.temperature,
-                "response_format": {"type": "json_object"},
-            }
-            try:
-                response = await asyncio.wait_for(
-                    client.chat.completions.create(**kwargs),
-                    timeout=cfg.timeout_sec,
-                )
-            except APIError as exc:
-                # 某些本地 OpenAI 兼容服务端不支持 response_format=json_object，尝试降级重试一次
-                msg = str(exc).lower()
-                if "response_format" in msg or "json_object" in msg:
-                    kwargs.pop("response_format", None)
-                    response = await asyncio.wait_for(
-                        client.chat.completions.create(**kwargs),
-                        timeout=cfg.timeout_sec,
-                    )
-                else:
-                    raise
+        client = self._injected_client or self._build_client(cfg)
+        progress_counter = progress if progress is not None else {"chars": 0}
+        deadline = time.perf_counter() + float(cfg.timeout_sec)
 
-            choices = getattr(response, "choices", None) or []
-            if not choices:
-                raise ValueError("LLM 响应缺少 choices")
-            message = getattr(choices[0], "message", None)
-            content = getattr(message, "content", None)
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("LLM 响应 message.content 为空")
-            return content
+        kwargs: dict[str, Any] = {
+            "model": cfg.model,
+            "messages": messages,
+            "stream": True,
+            "temperature": cfg.temperature,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
+        try:
+            response = await self._create_with_compat_fallback(client, kwargs, deadline)
+
+            # 兼容流式异步迭代器与普通 Completion 响应（含测试 Mock）
+            if hasattr(response, "__aiter__"):
+                return await self._consume_stream(response, deadline, progress_counter)
+
+            text = _extract_completion_text(response)
+            progress_counter["chars"] += len(text)
+            return text
         finally:
             if owns_client and hasattr(client, "close"):
-                await client.close()
+                close_res = client.close()
+                if inspect.isawaitable(close_res):
+                    await close_res
+
+    async def _create_with_compat_fallback(
+        self,
+        client: Any,
+        kwargs: dict[str, Any],
+        deadline: float,
+    ) -> Any:
+        """在兼容中转站/推理模型拒绝某些可选参数时，按需降级参数并重试。"""
+        for _ in range(4):
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                raise TimeoutError("发起请求前已超出总超时预算")
+            try:
+                return await asyncio.wait_for(
+                    client.chat.completions.create(**kwargs),
+                    timeout=remaining,
+                )
+            except APIError as exc:
+                msg = str(exc).lower()
+                if "response_format" in kwargs and ("response_format" in msg or "json_object" in msg):
+                    logger.info("服务端不支持 response_format=json_object，移除后重试。")
+                    kwargs.pop("response_format", None)
+                    continue
+                if "temperature" in kwargs and "temperature" in msg:
+                    logger.info("服务端不支持自定义 temperature，移除后重试。")
+                    kwargs.pop("temperature", None)
+                    continue
+                if kwargs.get("stream") is True and "stream" in msg:
+                    logger.info("服务端不支持 stream=True，降级为非流式重试。")
+                    kwargs["stream"] = False
+                    continue
+                if "max_tokens" in kwargs and "max_tokens" in msg:
+                    logger.info("服务端不支持 max_tokens，移除后重试。")
+                    kwargs.pop("max_tokens", None)
+                    continue
+                raise
+        # 理论不可达，作为安全兜底
+        remaining = max(0.1, deadline - time.perf_counter())
+        return await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=remaining)
+
+    async def _consume_stream(
+        self,
+        stream_response: Any,
+        deadline: float,
+        progress_counter: dict[str, int],
+    ) -> str:
+        """在总超时截止线内流式聚合并统计已接收字符数。"""
+        chunks: list[str] = []
+        aiter = stream_response.__aiter__()
+        try:
+            while True:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    raise TimeoutError("流式接收超过设定超时上限")
+                try:
+                    chunk = await asyncio.wait_for(aiter.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                piece = _extract_stream_chunk_text(chunk)
+                if piece:
+                    chunks.append(piece)
+                    progress_counter["chars"] += len(piece)
+        finally:
+            close_fn = getattr(stream_response, "close", None) or getattr(stream_response, "aclose", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+
+        combined = "".join(chunks)
+        if not combined.strip():
+            raise ValueError("LLM 流式响应未返回有效文本内容")
+        return combined
 
     @staticmethod
     def _validate_llm_payload(
