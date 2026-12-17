@@ -1,0 +1,234 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/header/graph.svg?title=Live2D+Motion+Director&subtitle=%E9%9D%A2%E5%90%91+VTube+Studio+%E7%9A%84%E5%8E%BB%E4%BA%BA%E6%9C%BA%E6%84%9F%E4%BB%BF%E7%94%9F%E9%9D%A2%E6%8D%95%E9%A9%B1%E5%8A%A8%E5%BC%95%E6%93%8E&align=left&mode=dark" />
+    <img alt="Live2D Motion Director" src="https://shieldcn.dev/header/graph.svg?title=Live2D+Motion+Director&subtitle=%E9%9D%A2%E5%90%91+VTube+Studio+%E7%9A%84%E5%8E%BB%E4%BA%BA%E6%9C%BA%E6%84%9F%E4%BB%BF%E7%94%9F%E9%9D%A2%E6%8D%95%E9%A9%B1%E5%8A%A8%E5%BC%95%E6%93%8E&align=left&mode=light" />
+  </picture>
+</p>
+
+<p align="center">
+  <strong>输入干声或混音音频 + 台本/歌词，经由声学音素对齐、本地/LLM 混合导演与 60fps 仿生动力学合成，实时驱动 VTube Studio 演绎自然逼真的唱歌与演说表演。</strong>
+</p>
+
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#系统架构">系统架构</a> ·
+  <a href="docs/VTS_SETUP.md">VTS 双模式与 OBS 录制指南</a> ·
+  <a href="#配置与接口说明">配置与接口</a> ·
+  <a href="#开发与测试">开发与测试</a>
+</p>
+
+<p align="center">
+  <img alt="Python 3.11" src="https://shieldcn.dev/badge/Python-3.11-blue.svg?variant=branded&logo=python" />
+  <img alt="VTube Studio Public API v1.0" src="https://shieldcn.dev/badge/VTube%20Studio-API%20v1.0-purple.svg?variant=secondary" />
+  <img alt="60fps Motion Engine" src="https://shieldcn.dev/badge/Motion-60fps%20Bionic-green.svg?variant=secondary" />
+  <img alt="Dual Mode 9-Axis and VBridger" src="https://shieldcn.dev/badge/Driver-Standard%20%2B%209--Axis%20%2F%20VBridger-orange.svg?variant=secondary" />
+</p>
+
+---
+
+## 核心特性
+
+### 1. 去人机感仿生动力学引擎
+- **音素 + 共振峰双通道融合口型**：结合 `PhonemeSegment` 协同发音前瞻与声学包络/共振峰特征，遇双唇音 `BILABIAL`（`b / p / m`）执行二阶滤波后强闭口门控，同步输出标准口型与 VBridger 7 路精细嘴型通道。
+- **二阶弹簧阻尼九轴运动链**：基于 $y + k_1\dot{y} + k_2\ddot{y} = x + k_3\dot{x}$ 临界步长子步迭代求解（60fps 永不发散），独立解耦头部三轴、躯干三轴、空间位移与呼吸，内置 **80–130ms 头身相位滞后** 与跨轴反向平衡，消除僵硬“纸片平移”。
+- **生理眨眼与 VOR 眼动反射**：对数正态非均匀眨眼间隔、快闭（~75ms）慢睁（~160ms）非对称曲线、左右眼异步、自然连眨、转头协同眨眼、笑眼上限联动、唱歌深情闭眼，以及头部转向反向 VOR 前庭眼动补偿与凝视微扫视。
+- **双场景表演策略与 4 套风格预设**：内置 `natural_speech`（自然杂谈演说）、`passionate_speech`（激情演讲）、`energetic_singing`（元气偶像唱歌）、`ballad_singing`（抒情慢歌）；演说模式强调重音点头与转折歪头，唱歌模式锚定节拍 8 字/钟摆律动、高音仰头前倾挑眉与间奏沉浸摇摆。
+
+### 2. 真人面捕随机性与不确定性机理
+通过 `StyleControls.randomness`（`0.0 ~ 1.0`）与可复现随机种子 `seed` 统一调制 6 项结构化随机机理——相同 `seed` 逐帧一致，一键「换一条演绎」即可获得宛如真人重录的新 Take：
+- **OU 均值回归基准漂移**：头/肩中轴在数十秒尺度内缓慢微移再自然回归，杜绝全程死锁 `0°`。
+- **马尔可夫非机械交替 + 反应时间抖动**：点头/歪头/摇摆方向避免机械左右交替，事件触发叠加 `-35ms ~ +55ms` 人类反应抖动与幅值起伏。
+- **泊松偶发微动作**：在低强度间隙自然穿插微歪头思考、嘴角不对称微扬、单侧微挑眉、话前微张嘴预备与深呼吸换姿。
+- **动态面部左右非对称**：左右眉高低、眼睑开合微差与眨眼 10–22ms 异步随时间缓慢演变。
+- **`<3Hz` 1/f 生理微震颤**：消除静止帧成为绝对笔直死线，同时严禁 `>4Hz` 高频抽搐。
+- **发声与口型临场微扰**：相同元音开口度随临场发声力度自然起伏。
+
+### 3. 干声与混音双兼容音频分析管线
+- 支持导入 `WAV / MP3 / FLAC / M4A` 音频，通过 FFmpeg 标准化为 `44.1kHz` 与 `16kHz` 并按 SHA256 缓存，同时生成 2000 桶 `WaveformPeaks` 供前端高帧率渲染。
+- 纯人声干声可一键直通零耗时；带伴奏混音支持延迟加载 CUDA 加速的 `demucs` / `audio-separator` 分离并缓存，未安装重型模型依赖时自动降级为 `spectral_center` 人声增强滤波。
+- 严格对齐 60fps 输出 10 通道 `AcousticFrames`（非对称 25ms/90ms RMS 包络、VAD、吸气换气检测、`librosa.yin` 周期性门控 F0、4.5–7.5Hz 颤音、共振峰元音特征）与唱歌模式 `BeatGrid` / `MusicSection`。
+- 优先使用 `faster-whisper` 强约束对齐用户台本/歌词，无模型权重或离线环境下自动无缝切换为 `EnergyFallbackAligner` 能量岛对齐，并映射为中英日跨语种 8 类音素（含双唇音前置闭口段）。
+
+### 4. 本地 + LLM 混合导演编排
+- **零外网纯本地基线 (`LocalDirector`)**：解析台本内联标签（如 `[微笑]`、`[深情]`、`[惊讶]`、`[闭眼]`、`[wink]`），融合音乐段落、高音/高能/换气段与模型真实 `.exp3.json` 表情目录，离线即可生成完整 `PerformanceScript`。
+- **可选 OpenAI 兼容 LLM 导演 (`LLMDirector`)**：兼容 OpenAI、DeepSeek、本地 Ollama 等任意 OpenAI 协议接口，向 LLM 注入对齐台本、段落摘要与当前模型真实表情/热键白名单；API Key 未配置、超时或返回校验失败时自动优雅降级回退本地基线。
+
+### 5. 双模式 VTS 驱动与本地 Web 可视化工作台
+- **双模式自适应驱动**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」，内置 0.15s 保活心跳（防止 VTS 1 秒无注入交还控制权）与 0.45s 平滑归位。
+- **暗色后期多轨工作台**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（波形/节拍/段落、对齐台本、情绪区间、动作/视线事件、VTS 表情/热键、60fps 参数曲线）、实时 Scrubbing 姿态预览、VTS 参数绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
+
+---
+
+## 系统架构
+
+系统采用“**离线深度理解 → 声明式可编辑剧本 → 确定性仿生动力学 → 单调时钟音画同步推流**”四段式流水线，将耗时特征分析与 60fps 实时驱动彻底解耦：
+
+![Live2D Motion Director 系统架构与仿生驱动流水线](assets/architecture.svg)
+
+---
+
+## 技术栈
+
+| 分层 | 核心技术 | 职责与说明 |
+| --- | --- | --- |
+| 后端运行环境 | Python 3.11 (`uv`) · FastAPI · Uvicorn · Pydantic v2 | 异步 REST / WebSocket 接口、全局 Schema 校验与工程持久化 |
+| VTS 通讯层 | `websockets` (`asyncio`) · 单调时钟 (`perf_counter`) | VTS Public API v1.0 鉴权、能力探测、双模式映射、60fps 推流与本地 Mock VTS |
+| 音频与对齐层 | FFmpeg · `librosa` · `scipy` · `soundfile` · `pypinyin` | 标准化解码、60fps 声学/BPM 特征提取、能量岛回退对齐与中英日音素映射 |
+| 可选 ML / 音频输出 | `faster-whisper` · `demucs` · `audio-separator` (`[ml]`) · `sounddevice` (`[audio-playback]`) | 延迟导入；安装可选扩展组后启用高精度 ASR、CUDA 人声分离与本机声卡直出 |
+| 混合导演层 | `openai` Python SDK (`AsyncOpenAI`) + 本地规则引擎 | 支持任意 OpenAI 兼容端点，内置本地零外网基线与失败自动回退 |
+| 前端工作台 | React 18 · Vite 6 · TypeScript 5.7 · Tailwind CSS 3 | 6 轨可视化时间轴编辑器、风格/随机感调参面板、VTS 向导与实时 WebSocket 同步 |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **操作系统**：Windows 10 / 11（PowerShell 5.1+）
+- **Python**：3.11（推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理虚拟环境）
+- **Node.js**：18+ 与 npm（用于构建和运行前端工作台）
+- **FFmpeg**：需已安装并位于系统 `PATH` 中
+- **VTube Studio**：开启 Public API（默认 `ws://127.0.0.1:8001`，详见 [VTS 配置指南](docs/VTS_SETUP.md)）
+- **可选 GPU**：配备 NVIDIA CUDA 显卡时可安装 `[ml]` 扩展组加速人声分离与语音对齐
+
+### 1. 安装依赖
+
+```powershell
+# 1) 安装后端 Python 3.11 核心与开发依赖
+cd backend
+uv sync --python 3.11 --extra dev
+
+# （可选）安装 CUDA 人声分离与 faster-whisper 扩展依赖
+# uv sync --python 3.11 --extra dev --extra ml
+
+# （可选）安装本机声卡直接播放音频扩展依赖
+# uv sync --python 3.11 --extra dev --extra audio-playback
+
+# 2) 安装前端依赖
+cd ..\frontend
+npm install
+```
+
+### 2. 一键启动工作台（推荐）
+
+在仓库根目录直接运行 [`start.ps1`](start.ps1)，脚本会自动配置 `PYTHONUTF8=1` 与 `PYTHONPATH`（解决 Windows 中文路径下 Python 3.11 读取 `.pth` 的 GBK 解码问题），并同时启动 FastAPI 后端（`http://127.0.0.1:8000`）与 Vite 前端（`http://127.0.0.1:5173`）：
+
+```powershell
+# 同时启动前后端（按 Ctrl+C 统一优雅停止）
+.\start.ps1
+
+# 仅启动后端（支持开发热重载）
+.\start.ps1 -BackendOnly -Reload
+
+# 仅启动前端工作台
+.\start.ps1 -FrontendOnly
+```
+
+> [!NOTE]
+> 如需手动在 `backend/` 目录下直接运行后端命令，请先设置 UTF-8 与 `PYTHONPATH` 环境变量：
+> ```powershell
+> cd backend
+> $env:PYTHONUTF8 = "1"; $env:PYTHONPATH = "$PWD\src"
+> uv run uvicorn --app-dir src live2d_director.api.main:app --host 127.0.0.1 --port 8000
+> ```
+
+### 3. 五步完成首支表演录制
+
+1. 浏览器访问 **`http://127.0.0.1:5173`**，点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
+2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」），粘贴台本或歌词并可按需插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等内联标签。
+3. 点击 **分析音频与对齐**，等待进度完成，再点击 **本地导演编排**（或在顶栏配置 OpenAI 兼容 API 后使用 **LLM 智能导演编排**）。
+4. 在中央 6 轨时间轴上拖动游标实时预览模型姿态，微调情绪区间、动作/视线/表情事件，在右栏切换 4 套风格预设、调节 **真人随机感** 滑块或点击 **换一条演绎（随机种子）** 挑选最满意的 Take。
+5. 开启顶栏 **3 秒预备拍倒计时**，配合 OBS 按下录屏并启动同步播放；如需校准音画偏移，参考 [VTube Studio 双模式配置与 OBS 录制指南](docs/VTS_SETUP.md)。
+
+---
+
+## 配置与接口说明
+
+<details>
+<summary><strong>展开查看全部环境变量（前缀 <code>LIVE2D_DIRECTOR_</code>，支持 <code>.env</code> 文件）</strong></summary>
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LIVE2D_DIRECTOR_VTS_WS_URL` | `ws://127.0.0.1:8001` | VTube Studio Public API WebSocket 地址 |
+| `LIVE2D_DIRECTOR_VTS_PLUGIN_NAME` | `Live2D Motion Director` | VTS 鉴权弹窗显示的插件名 |
+| `LIVE2D_DIRECTOR_VTS_PLUGIN_DEVELOPER` | `Moeka` | VTS 鉴权弹窗显示的开发者名 |
+| `LIVE2D_DIRECTOR_VTS_TOKEN_PATH` | `<repo>/data/vts_token.json` | 本地持久化 VTS 鉴权 Token 文件路径 |
+| `LIVE2D_DIRECTOR_VTS_DEFAULT_MODE` | `standard` | 默认驱动模式：`standard` 或 `enhanced` |
+| `LIVE2D_DIRECTOR_DATA_DIR` | `<repo>/data` | 工程数据、音频缓存与运行配置根目录 |
+| `LIVE2D_DIRECTOR_FPS` | `60` | 动作合成与推流帧率（支持 `24 ~ 120`） |
+| `LIVE2D_DIRECTOR_AUDIO_OFFSET_MS` | `0.0` | 默认音画延迟补偿偏移（毫秒，范围 `-2000 ~ 2000`） |
+| `LIVE2D_DIRECTOR_COUNTDOWN_SECONDS` | `3.0` | 录制模式默认预备拍倒计时（秒） |
+| `LIVE2D_DIRECTOR_RESET_DURATION_SEC` | `0.45` | 停止推流时平滑归位时长（秒） |
+| `LIVE2D_DIRECTOR_LLM_ENABLED` | `false` | 是否启用 OpenAI 兼容 LLM 导演 |
+| `LIVE2D_DIRECTOR_LLM_API_KEY` | *(空，服务端敏感)* | OpenAI 兼容 API Key（API 仅返回脱敏掩码，不回显明文） |
+| `LIVE2D_DIRECTOR_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址（可填 DeepSeek / Ollama 等） |
+| `LIVE2D_DIRECTOR_LLM_MODEL` | `gpt-4o-mini` | 导演编排使用的 LLM 模型名 |
+| `LIVE2D_DIRECTOR_WHISPER_MODEL_SIZE` | `medium` | `faster-whisper` 模型规格 |
+| `LIVE2D_DIRECTOR_WHISPER_DEVICE` | `auto` | ASR 推理设备（`auto` / `cuda` / `cpu`） |
+| `LIVE2D_DIRECTOR_API_HOST` | `127.0.0.1` | FastAPI 监听地址 |
+| `LIVE2D_DIRECTOR_API_PORT` | `8000`（`api/main.py` 默认） | FastAPI 监听端口（与 `frontend/vite.config.ts` 代理一致） |
+
+</details>
+
+<details>
+<summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
+
+- **系统与配置**：`GET /api/health`、`GET / PUT /api/config`、`GET /api/presets`
+- **VTS 控制与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`
+- **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
+- **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek}`、`PATCH /api/playback/settings`、`WS /ws/events`
+
+</details>
+
+---
+
+## 项目目录结构
+
+```text
+Live2D仿真驱动/
+├── start.ps1                           # Windows PowerShell 5.1 一键启动脚本
+├── assets/
+│   └── architecture.svg                # 系统架构与仿生驱动流水线矢量图
+├── docs/
+│   └── VTS_SETUP.md                    # VTube Studio 双模式配置与 OBS 同步录制指南
+├── backend/
+│   ├── pyproject.toml                  # uv + Python 3.11 工程配置与依赖分组
+│   ├── src/live2d_director/
+│   │   ├── config.py                   # AppSettings 环境变量配置
+│   │   ├── schemas/                    # 全局 Pydantic v2 数据契约 (vts/audio/script/motion/project)
+│   │   ├── vts/                        # VTS 协议、鉴权客户端、双模式映射、60fps 推流与 Mock Server
+│   │   ├── audio/                      # FFmpeg 标准化、人声分离、声学特征、BPM 与强对齐管线
+│   │   ├── motion/                     # 仿生动力学：口型、二阶弹簧九轴、眨眼 VOR、随机性与预设
+│   │   ├── director/                   # 纯本地离线导演、OpenAI 兼容 LLM 导演与统一门面
+│   │   ├── sync/                       # 单调时钟音画同步播放引擎与音频输出封装
+│   │   └── api/                        # FastAPI 路由、工程持久化、运行时编排与 WebSocket 广播
+│   └── tests/                          # pytest 自动化单元与联调测试套件
+└── frontend/
+    ├── package.json                    # React 18 + Vite 6 + TypeScript + Tailwind CSS 配置
+    ├── vite.config.ts                  # /api 与 /ws 开发代理配置
+    └── src/
+        ├── components/                 # TopBar、LeftSidebar、TimelineEditor、RightInspector、VTSDrawer、LLMSettingsModal
+        ├── services/                   # REST / WebSocket 客户端封装
+        └── types/                      # 前后端对齐 TypeScript 类型定义
+```
+
+---
+
+## 开发与测试
+
+所有后端自动化测试均内置合成音频与本地异步 `MockVTSServer`，**无需启动实体 VTube Studio 或联网下载模型**即可运行：
+
+```powershell
+# 后端单元测试与静态代码检查
+cd backend
+uv run pytest -v
+uv run ruff check src tests
+
+# 前端 TypeScript 类型检查与生产构建
+cd ..\frontend
+npx tsc --noEmit
+npm run build
+```
+
+> [!TIP]
+> 详细规划与开发历程记录于 `.planning/` 目录（`PROJECT.md`、`REQUIREMENTS.md`、`ROADMAP.md`、`research/ARCHITECTURE.md`）。

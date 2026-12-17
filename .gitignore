@@ -25,6 +25,7 @@ pnpm-debug.log*
 .runtime/
 
 # Audio workspaces & model weights (keep tiny test fixtures)
+/data/
 workspace_data/
 cache/
 pretrained_models/

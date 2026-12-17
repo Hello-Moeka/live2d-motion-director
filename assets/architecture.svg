@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 386" width="780">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+  </defs>
+
+  <!-- White background card for dark/light GitHub parity -->
+  <rect x="0" y="0" width="780" height="386" rx="8" fill="#ffffff"/>
+
+  <!-- Title centered on content center x=390 -->
+  <text x="390" y="34" font-size="16" font-weight="600" text-anchor="middle" fill="#1e293b">Live2D Motion Director 系统架构与仿生驱动流水线</text>
+
+  <!-- Layer 1: Background dashed grouping containers -->
+  <!-- Pipeline container: x=24, y=54, w=732, h=180, right=756, bottom=234 -->
+  <rect x="24" y="54" width="732" height="180" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="36" y="69" font-size="11" fill="#64748b">离线深度分析、混合导演编排与 60fps 仿生动力学流水线</text>
+
+  <!-- Bottom-left container: x=24, y=262, w=352, h=100, right=376, bottom=362 -->
+  <rect x="24" y="262" width="352" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="36" y="277" font-size="11" fill="#64748b">实时驱动与同步录制输出</text>
+
+  <!-- Bottom-right container: x=404, y=262, w=352, h=100, right=756, bottom=362 -->
+  <rect x="404" y="262" width="352" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="416" y="277" font-size="11" fill="#64748b">本地 Web 可视化工作台 (FastAPI + React)</text>
+
+  <!-- Layer 2: Connectors and arrows (5px start clearance, 11px end clearance) -->
+  <!-- B1 (right=256) -> B2 (left=284) at y=109 -->
+  <path d="M261,109 L273,109" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <!-- B2 (right=496) -> B3 (left=524) at y=109 -->
+  <path d="M501,109 L513,109" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <!-- B3 (bottom=136) -> B4 (top=164) at x=630 -->
+  <path d="M630,141 L630,153" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <!-- B4 (left=524) -> B5 (right=496) at y=191 -->
+  <path d="M519,191 L507,191" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <!-- B5 (left=284) -> B6 (right=256) at y=191 -->
+  <path d="M279,191 L267,191" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+
+  <!-- Pipeline container (bottom=234) -> Output container (top=262) at x=200 -->
+  <path d="M200,239 L200,251" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+
+  <!-- Pipeline container (bottom=234) <-> Web Workbench container (top=262) -->
+  <path d="M540,239 L540,251" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M620,257 L620,245" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+
+  <!-- Layer 3: Boxes and labels -->
+  <!-- Row 1: y=82, h=54 (bottom=136), line1 y=104, line2 y=122 -->
+  <!-- B1: x=44, w=212, cx=150 -->
+  <rect x="44" y="82" width="212" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="150" y="104" font-size="12" font-weight="600" text-anchor="middle" fill="#1e40af">音频解码与人声分离</text>
+  <text x="150" y="122" font-size="10" text-anchor="middle" fill="#1e40af">FFmpeg 标准化 · 可选 CUDA 分离</text>
+
+  <!-- B2: x=284, w=212, cx=390 -->
+  <rect x="284" y="82" width="212" height="54" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="390" y="104" font-size="12" font-weight="600" text-anchor="middle" fill="#b45309">60fps 声学与台本对齐</text>
+  <text x="390" y="122" font-size="10" text-anchor="middle" fill="#b45309">F0 颤音 · 节拍段落 · 中英日音素</text>
+
+  <!-- B3: x=524, w=212, cx=630 -->
+  <rect x="524" y="82" width="212" height="54" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="630" y="104" font-size="12" font-weight="600" text-anchor="middle" fill="#6b21a8">本地 + LLM 混合导演</text>
+  <text x="630" y="122" font-size="10" text-anchor="middle" fill="#6b21a8">PerformanceScript 多轨声明式剧本</text>
+
+  <!-- Row 2: y=164, h=54 (bottom=218), line1 y=186, line2 y=204 -->
+  <!-- B6: x=44, w=212, cx=150 -->
+  <rect x="44" y="164" width="212" height="54" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="150" y="186" font-size="12" font-weight="600" text-anchor="middle" fill="#166534">高精度音画同步引擎</text>
+  <text x="150" y="204" font-size="10" text-anchor="middle" fill="#166534">单调时钟 · 毫秒补偿 · 3s 倒计时</text>
+
+  <!-- B5: x=284, w=212, cx=390 -->
+  <rect x="284" y="164" width="212" height="54" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="390" y="186" font-size="12" font-weight="600" text-anchor="middle" fill="#166534">60fps MotionTrack</text>
+  <text x="390" y="204" font-size="10" text-anchor="middle" fill="#166534">32 路归一化通道 + 表情/热键事件</text>
+
+  <!-- B4: x=524, w=212, cx=630 -->
+  <rect x="524" y="164" width="212" height="54" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="630" y="186" font-size="12" font-weight="600" text-anchor="middle" fill="#b45309">去人机感仿生动力学</text>
+  <text x="630" y="204" font-size="10" text-anchor="middle" fill="#b45309">二阶弹簧九轴 · 眨眼 VOR · 随机感</text>
+
+  <!-- Bottom-left boxes: y=290, h=54 (bottom=344), line1 y=312, line2 y=330 -->
+  <!-- B7: x=42, w=144, cx=114 -->
+  <rect x="42" y="290" width="144" height="54" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="114" y="312" font-size="12" font-weight="600" text-anchor="middle" fill="#9d174d">VTube Studio API</text>
+  <text x="114" y="330" font-size="10" text-anchor="middle" fill="#9d174d">双模式 60fps 实时推流</text>
+
+  <!-- B8: x=214, w=144, cx=286 (gap = 214 - 186 = 28) -->
+  <rect x="214" y="290" width="144" height="54" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="286" y="312" font-size="12" font-weight="600" text-anchor="middle" fill="#166534">本地音频输出</text>
+  <text x="286" y="330" font-size="10" text-anchor="middle" fill="#166534">配合 OBS 录屏采集</text>
+
+  <!-- Bottom-right boxes: y=290, h=54 (bottom=344), line1 y=312, line2 y=330 -->
+  <!-- B9: x=422, w=144, cx=494 -->
+  <rect x="422" y="290" width="144" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="494" y="312" font-size="12" font-weight="600" text-anchor="middle" fill="#1e40af">6 轨时间轴编辑器</text>
+  <text x="494" y="330" font-size="10" text-anchor="middle" fill="#1e40af">波形 · 字幕 · 曲线预览</text>
+
+  <!-- B10: x=594, w=144, cx=666 (gap = 594 - 566 = 28) -->
+  <rect x="594" y="290" width="144" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="666" y="312" font-size="12" font-weight="600" text-anchor="middle" fill="#1e40af">风格与 VTS 向导</text>
+  <text x="666" y="330" font-size="10" text-anchor="middle" fill="#1e40af">随机感 · 绑定核对脉冲</text>
+</svg>
