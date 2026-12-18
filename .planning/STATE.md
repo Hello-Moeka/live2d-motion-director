@@ -23,15 +23,15 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-17)
 Phase: 5 of 5 (本地 Web 工作台、音画同步录制与文档完善)
 Plan: 4 of 4 in current phase
 Status: Completed (100%)
-Last activity: 2026-12-18 — 完成启动 4 级硬件自动探测与纯 CPU 多级兜底、时间轴播放指针自动翻页跟随、顶栏防错位修复并推送至 `origin/main`
+Last activity: 2026-12-18 — 完成时间轴移动/起播/区间循环 VTS 表情差集回溯同步（防表情错乱、防历史热键/表情狂重放、尊重保护锁）并推送至 `origin/main`
 
 Progress: [██████████] 100%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / 4 级硬件探测与纯 CPU 多级兜底 / 全套工作台交互精修)
-- Verification summary: `uv run --no-sync pytest -v` **185 passed (23.13s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
+- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / 4 级硬件探测与纯 CPU 兜底 / 全套工作台交互与 VTS 表情状态回溯同步)
+- Verification summary: `uv run --no-sync pytest -v` **190 passed (33.38s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
 
 **By Phase:**
 
@@ -41,7 +41,7 @@ Progress: [██████████] 100%
 | 2. 音频处理、人声分离与台本强对齐 | 3/3 | Complete | `test_audio_*` 30 passed（含 4 级硬件探测、纯 CPU 多级兜底与 RTX 3090 CUDA 实测） |
 | 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 32 passed（8 套预设含 `user_tuned_singing`、8–16 拍从容语汇与眼动精修） |
 | 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 52 passed（4.2s 动作冷却、换装/配饰自动保护、85%–92% 镜头聚焦与流式防超时） |
-| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 10 + `test_api` 22 + 顶栏防错位/自动翻页跟随/硬件档位徽标 |
+| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 14 + `test_api` 23 + 时间轴 VTS 表情差集回溯同步与防历史重放 |
 
 ## Accumulated Context
 
@@ -74,5 +74,5 @@ None.
 ## Session Continuity
 
 Last session: 2026-12-18
-Stopped at: 完成 4 级硬件自动探测与纯 CPU 多级兜底、时间轴自动翻页跟随、顶栏防错位修复与文档同步推送
+Stopped at: 完成时间轴移动/起播/循环回跳 VTS 表情差集回溯同步、文档同步与推送至 origin/main
 Resume file: None

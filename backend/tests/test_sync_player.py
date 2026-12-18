@@ -22,6 +22,7 @@ from live2d_director.sync import (
     PlaybackStatus,
     SoundDeviceAudioPlayer,
     SyncPlaybackEngine,
+    compute_active_expressions_at_time,
     sample_track_frame,
 )
 
@@ -598,6 +599,151 @@ async def test_callback_exceptions_do_not_crash_60fps_playback_loop() -> None:
     assert expr_attempts == 2
     assert hk_attempts == 1
     assert len(frames_received) >= 15
+
+
+# ---------------------------------------------------------------------------
+# 10. 时间轴移动/起播/循环 VTS 表情状态回溯同步器测试 (#167)
+# ---------------------------------------------------------------------------
+
+
+def test_compute_active_expressions_at_time_replays_history() -> None:
+    track = _make_linear_track(
+        duration=2.0,
+        fps=60,
+        expression_events=[
+            ExpressionEvent(id="e1", time=0.2, expression="smile.exp3.json", active=True),
+            ExpressionEvent(id="e2", time=0.6, expression="blush.exp3.json", active=True),
+            ExpressionEvent(id="e3", time=0.9, expression="smile.exp3.json", active=False),
+            ExpressionEvent(id="e4", time=1.2, expression="blush.exp3.json", active=False),
+            # 同时间戳先关后开（连续无缝衔接）
+            ExpressionEvent(id="e5", time=1.2, expression="blush.exp3.json", active=True),
+            ExpressionEvent(id="e6", time=1.6, expression="blush.exp3.json", active=False),
+        ],
+    )
+
+    assert compute_active_expressions_at_time(track, 0.0) == {}
+    assert set(compute_active_expressions_at_time(track, 0.3).keys()) == {"smile.exp3.json"}
+    assert set(compute_active_expressions_at_time(track, 0.7).keys()) == {"smile.exp3.json", "blush.exp3.json"}
+    assert set(compute_active_expressions_at_time(track, 1.0).keys()) == {"blush.exp3.json"}
+    assert set(compute_active_expressions_at_time(track, 1.2).keys()) == {"blush.exp3.json"}
+    assert compute_active_expressions_at_time(track, 1.8) == {}
+
+
+@pytest.mark.asyncio
+async def test_seek_reconciles_expressions_diff_without_redundant_resends() -> None:
+    track = _make_linear_track(
+        duration=2.0,
+        fps=60,
+        expression_events=[
+            ExpressionEvent(id="e_a_on", time=0.2, expression="smile.exp3.json", active=True, fade_time=0.3),
+            ExpressionEvent(id="e_a_off", time=0.8, expression="smile.exp3.json", active=False, fade_time=0.3),
+            ExpressionEvent(id="e_b_on", time=1.0, expression="shy.exp3.json", active=True, fade_time=0.3),
+            ExpressionEvent(id="e_b_off", time=1.5, expression="shy.exp3.json", active=False, fade_time=0.3),
+        ],
+        hotkey_events=[
+            HotkeyEvent(id="hk_early", time=0.3, hotkey_id="hk_wave"),
+        ],
+    )
+    mock_vts = _MockStreamerAndClient()
+    engine = SyncPlaybackEngine(streamer=mock_vts, ease_in_duration_sec=0.0, ease_out_duration_sec=0.0)
+    engine.load(track)
+
+    # 1. 前移到表情 A 激活区间内 -> 自动切入 A（scrub_fade_time=0.12），不触碰任何未由引擎开启的换装表情
+    await engine.seek(0.5, preview=True)
+    assert engine.active_expressions == frozenset({"smile.exp3.json"})
+    assert mock_vts.expressions == [("smile.exp3.json", True, 0.12)]
+    assert "e_a_on" in engine.consumed_expression_ids
+    assert "hk_early" in engine.consumed_hotkey_ids
+    assert mock_vts.hotkeys == []
+
+    # 2. 在表情 A 激活区间内继续拖动 -> 差集为空，零冗余重发
+    await engine.seek(0.65, preview=True)
+    assert len(mock_vts.expressions) == 1
+
+    # 3. 跨表情跳转到表情 B 激活区间 -> 自动关闭 A 并激活 B
+    await engine.seek(1.2, preview=True)
+    assert engine.active_expressions == frozenset({"shy.exp3.json"})
+    assert mock_vts.expressions[1:] == [
+        ("smile.exp3.json", False, 0.12),
+        ("shy.exp3.json", True, 0.12),
+    ]
+
+    # 4. 拖到关闭区间 -> 自动关闭残留 B
+    await engine.seek(1.7, preview=True)
+    assert engine.active_expressions == frozenset()
+    assert mock_vts.expressions[-1] == ("shy.exp3.json", False, 0.12)
+
+    # 5. 先切回 A 激活态，再拖到全部表情之前（0.05s）-> 自动关掉残留 A
+    await engine.seek(0.4, preview=True)
+    assert engine.active_expressions == frozenset({"smile.exp3.json"})
+    await engine.seek(0.05, preview=True)
+    assert engine.active_expressions == frozenset()
+    assert mock_vts.expressions[-1] == ("smile.exp3.json", False, 0.12)
+
+
+@pytest.mark.asyncio
+async def test_play_from_middle_reconciles_expression_and_skips_historical_events() -> None:
+    track = _make_linear_track(
+        duration=0.65,
+        fps=60,
+        expression_events=[
+            ExpressionEvent(id="e_hist_on", time=0.05, expression="angry.exp3.json", active=True),
+            ExpressionEvent(id="e_hist_off", time=0.15, expression="angry.exp3.json", active=False),
+            ExpressionEvent(id="e_curr_on", time=0.20, expression="smile.exp3.json", active=True),
+            ExpressionEvent(id="e_future_on", time=0.52, expression="star.exp3.json", active=True),
+        ],
+        hotkey_events=[
+            HotkeyEvent(id="hk_past", time=0.10, hotkey_id="hk_old_action"),
+            HotkeyEvent(id="hk_future", time=0.48, hotkey_id="hk_new_action"),
+        ],
+    )
+    mock_vts = _MockStreamerAndClient()
+    engine = SyncPlaybackEngine(streamer=mock_vts, ease_in_duration_sec=0.0, ease_out_duration_sec=0.0)
+    engine.load(track)
+
+    await engine.play(start_time=0.35, smooth_reset_on_finish=False, wait=True)
+
+    # 历史表情 angry 与历史热键 hk_old_action 绝不被重放
+    expr_names_activated = [name for name, active, _ in mock_vts.expressions if active]
+    assert "angry.exp3.json" not in expr_names_activated
+    assert mock_vts.hotkeys == ["hk_new_action"]
+
+    # 起播时刻应激活的 smile 仅激活一次，未来表情 star 按时触发
+    assert expr_names_activated.count("smile.exp3.json") == 1
+    assert expr_names_activated.count("star.exp3.json") == 1
+
+
+@pytest.mark.asyncio
+async def test_loop_wrap_reconciles_expressions_accurately() -> None:
+    track = _make_linear_track(
+        duration=1.0,
+        fps=60,
+        expression_events=[
+            # loop_start=0.20 前开启且持续跨整个循环区间，回绕时应保持激活不冗余重发
+            ExpressionEvent(id="e_bg_on", time=0.05, expression="smile.exp3.json", active=True),
+            # 循环区间内 0.28s 开启但未在循环内关闭，回绕到 0.20s 时应自动关闭，并在下轮 0.28s 重新触发
+            ExpressionEvent(id="e_in_on", time=0.28, expression="wink.exp3.json", active=True),
+        ],
+    )
+    mock_vts = _MockStreamerAndClient()
+    engine = SyncPlaybackEngine(streamer=mock_vts, ease_in_duration_sec=0.0, ease_out_duration_sec=0.0)
+    engine.load(track)
+    engine.set_loop(0.20, 0.36, enabled=True)
+
+    await engine.play(start_time=0.20, smooth_reset_on_finish=False, wait=False)
+    await asyncio.sleep(0.46)
+    await engine.stop(smooth_reset=False)
+
+    smile_on_count = sum(1 for n, a, _ in mock_vts.expressions if n == "smile.exp3.json" and a is True)
+    wink_on_count = sum(1 for n, a, _ in mock_vts.expressions if n == "wink.exp3.json" and a is True)
+    wink_off_count = sum(1 for n, a, _ in mock_vts.expressions if n == "wink.exp3.json" and a is False)
+
+    # smile 在整个循环期间持续有效 -> 仅开启 1 次，零冗余重发
+    assert smile_on_count == 1
+    # wink 跨多轮循环均触发且在回绕时自动关闭复位
+    assert wink_on_count >= 2
+    assert wink_off_count >= 2
+
 
 
 

@@ -18,10 +18,13 @@
   - `AudioPipeline`、`VocalSeparator` 与 `FasterWhisperASR` 落地完整 `CUDA Demucs → CPU Demucs → spectral_center` 及 `CUDA ASR → CPU int8 → EnergyFallbackAligner` 多级运行时兜底，无显卡电脑 100% 稳定运行。
 - **时间轴播放指针自动翻页跟随**：
   - `TimelineEditor.tsx` 工具栏新增默认开启的「自动跟随」开关；播放指针到达视口最右端或区间循环跳回左侧时自动翻页滚动保持游标可见，拖拽期间自动暂停跟随不抢滚。
+- **时间轴移动/起播/循环回跳 VTS 表情差集回溯同步 (`sync/player.py`, `api/runtime.py`)**：
+  - 新增 `compute_active_expressions_at_time` 与 `_reconcile_expressions_at_time`：按 `(time, active)` 升序（同时间戳先关后开）重放目标时刻前的表情事件，严格按差集仅关闭残留表情、切换开启前一个应激活的 VTS 表情（已激活表情零冗余重发，绝不触碰受保护的换装/配饰表情）。
+  - 统一接入 `seek` 拖动/点击跳转、中间时刻起播 (`play`/`resume`) 与区间循环回跳 (`loop_end → loop_start`)，同步预标历史表情与热键 ID 为已消费，彻底杜绝表情错乱或中间起播狂闪历史事件。
 
 ### Changed
 - 开源协议切换为 **GNU Affero General Public License v3.0 (AGPL-3.0)**。
-- 后端自动化测试扩充至 **185 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
+- 后端自动化测试扩充至 **190 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
 
 ### Fixed
 - **彻底修复顶栏在常见视口下错位与文字换行挤压**：`TopBar.tsx` 全控件补齐 `whitespace-nowrap shrink-0`、导出/导入改为紧凑图标按钮并增加主容器横向溢出保护，在 `1280px–1920px` 视口下严格单行齐整、零折行、零重叠。

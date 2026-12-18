@@ -188,6 +188,26 @@ def sample_track_frame(track: MotionTrack, time_sec: float) -> MotionFrame | Non
     return blend_motion_frames(frames[i0], frames[i1], frac, time_sec=time_sec)
 
 
+def compute_active_expressions_at_time(
+    track: MotionTrack,
+    time_sec: float,
+) -> dict[str, ExpressionEvent]:
+    """按时间升序重放所有 ``ev.time <= time_sec`` 的表情事件，返回目标时刻应激活的 VTS 表情快照。"""
+    active_map: dict[str, ExpressionEvent] = {}
+    ordered = sorted(
+        track.expression_events,
+        key=lambda ev: (ev.time, 1 if ev.active else 0),
+    )
+    for ev in ordered:
+        if ev.time > time_sec + 1e-6:
+            break
+        if ev.active:
+            active_map[ev.expression] = ev
+        else:
+            active_map.pop(ev.expression, None)
+    return active_map
+
+
 class _WindowsHighResTimer:
     """在 Windows 下临时请求 1ms 多媒体时钟精度，显著降低 60fps asyncio 睡眠抖动。"""
 
@@ -278,6 +298,8 @@ class SyncPlaybackEngine:
 
         self._last_sent_frame: MotionFrame = MotionFrame.neutral()
         self._active_expressions: set[str] = set()
+        self._consumed_expr_ids: set[str] = set()
+        self._consumed_hotkey_ids: set[str] = set()
         self._expr_cursor: int = 0
         self._hk_cursor: int = 0
 
@@ -337,6 +359,14 @@ class SyncPlaybackEngine:
     @property
     def active_expressions(self) -> frozenset[str]:
         return frozenset(self._active_expressions)
+
+    @property
+    def consumed_expression_ids(self) -> frozenset[str]:
+        return frozenset(self._consumed_expr_ids)
+
+    @property
+    def consumed_hotkey_ids(self) -> frozenset[str]:
+        return frozenset(self._consumed_hotkey_ids)
 
     @property
     def status(self) -> PlaybackStatus:
@@ -402,12 +432,17 @@ class SyncPlaybackEngine:
         """加载待播放的 60fps ``MotionTrack`` 与可选本地音频文件路径。"""
         self._track = track
         self._audio_path = Path(audio_path) if audio_path is not None else None
-        self._expressions_sorted = sorted(track.expression_events, key=lambda e: (e.time, not e.active))
+        self._expressions_sorted = sorted(
+            track.expression_events,
+            key=lambda e: (e.time, 1 if e.active else 0),
+        )
         self._hotkeys_sorted = sorted(track.hotkey_events, key=lambda e: e.time)
         self._audio_backend.load(self._audio_path, track.duration)
         self._current_time = 0.0
         self._motion_time = self._av_offset_ms / 1000.0
         self._frame_index = 0
+        self._consumed_expr_ids.clear()
+        self._consumed_hotkey_ids.clear()
         self._reset_event_cursors(self._motion_time)
         if self._loop_end is not None and self._loop_end > track.duration:
             self._loop_end = track.duration
@@ -603,6 +638,8 @@ class SyncPlaybackEngine:
             self._current_time = 0.0
             self._motion_time = self._av_offset_ms / 1000.0
             self._frame_index = 0
+            self._consumed_expr_ids.clear()
+            self._consumed_hotkey_ids.clear()
             self._state = PlaybackState.IDLE
             await self._broadcast_status()
             return self.status
@@ -613,7 +650,7 @@ class SyncPlaybackEngine:
         *,
         preview: bool = True,
     ) -> MotionFrame | None:
-        """定位至任意时刻 ``time_sec``，支持实时单帧姿态预览（scrubbing）与表情同步。"""
+        """定位至任意时刻 ``time_sec``，支持实时单帧姿态预览（scrubbing）与表情回溯同步。"""
         if self._track is None:
             return None
 
@@ -629,12 +666,13 @@ class SyncPlaybackEngine:
             ),
         )
         self._audio_backend.seek(clamped)
-        self._reset_event_cursors(motion_t)
 
         frame = sample_track_frame(self._track, max(0.0, motion_t))
         if preview and frame is not None:
-            await self._reconcile_expressions_at(max(0.0, motion_t))
+            await self._reconcile_expressions_at_time(self._track, motion_t)
             await self._emit_frame(frame)
+        else:
+            self._mark_events_consumed_up_to(self._track, motion_t)
 
         await self._broadcast_status()
         return frame
@@ -689,9 +727,8 @@ class SyncPlaybackEngine:
                 initial_motion_time = start_time + self._av_offset_ms / 1000.0
                 self._motion_time = initial_motion_time
 
-                # 启动音频时钟并同步事件游标（包含 t == start_time 的事件）
-                self._reset_event_cursors(initial_motion_time, inclusive_start=True)
-                await self._reconcile_expressions_at(max(0.0, initial_motion_time), skip_exact_at=initial_motion_time)
+                # 启动音频时钟并按差集回溯同步起播时刻的表情状态，同时预标 <= initial_motion_time 的历史事件为已消费
+                await self._reconcile_expressions_at_time(track, initial_motion_time)
                 self._audio_backend.play(start_time)
                 await self._broadcast_status()
 
@@ -718,7 +755,7 @@ class SyncPlaybackEngine:
 
                     audio_time = self._audio_backend.get_position()
 
-                    # 处理区间循环回绕
+                    # 处理区间循环回绕：按差集精准复位至 loop_start 应有的表情状态并重置消费集合
                     if (
                         self._loop_enabled
                         and self._loop_start is not None
@@ -728,8 +765,7 @@ class SyncPlaybackEngine:
                         audio_time = self._loop_start
                         self._audio_backend.seek(audio_time)
                         loop_motion_t = audio_time + self._av_offset_ms / 1000.0
-                        self._reset_event_cursors(loop_motion_t, inclusive_start=True)
-                        await self._reconcile_expressions_at(max(0.0, loop_motion_t), skip_exact_at=loop_motion_t)
+                        await self._reconcile_expressions_at_time(track, loop_motion_t)
 
                     # 检查是否自然到达尾帧
                     trailing_tail = max(0.0, -self._av_offset_ms / 1000.0)
@@ -940,6 +976,13 @@ class SyncPlaybackEngine:
         ):
             self._hk_cursor += 1
 
+    def _mark_events_consumed_up_to(self, track: MotionTrack, sampled_t: float) -> None:
+        """将所有 ``time <= sampled_t`` 的表情与热键事件 ID 标为已消费，并推进游标。"""
+        cutoff = sampled_t + 1e-6
+        self._consumed_expr_ids = {ev.id for ev in track.expression_events if ev.time <= cutoff}
+        self._consumed_hotkey_ids = {hk.id for hk in track.hotkey_events if hk.time <= cutoff}
+        self._reset_event_cursors(sampled_t, inclusive_start=False)
+
     async def _dispatch_due_events(self, motion_time: float) -> None:
         while (
             self._expr_cursor < len(self._expressions_sorted)
@@ -947,6 +990,9 @@ class SyncPlaybackEngine:
         ):
             ev = self._expressions_sorted[self._expr_cursor]
             self._expr_cursor += 1
+            if ev.id in self._consumed_expr_ids:
+                continue
+            self._consumed_expr_ids.add(ev.id)
             await self._emit_expression(ev)
 
         while (
@@ -955,6 +1001,9 @@ class SyncPlaybackEngine:
         ):
             hk = self._hotkeys_sorted[self._hk_cursor]
             self._hk_cursor += 1
+            if hk.id in self._consumed_hotkey_ids:
+                continue
+            self._consumed_hotkey_ids.add(hk.id)
             await self._emit_hotkey(hk)
 
     async def _emit_expression(self, event: ExpressionEvent) -> None:
@@ -991,45 +1040,46 @@ class SyncPlaybackEngine:
         except Exception as exc:
             logger.warning("hotkey_callback 执行失败（热键=%s，已忽略继续播放）: %s", event.hotkey_id, exc)
 
-    async def _reconcile_expressions_at(
+    async def _reconcile_expressions_at_time(
         self,
-        motion_time: float,
+        track: MotionTrack,
+        sampled_t: float,
         *,
-        skip_exact_at: float | None = None,
-    ) -> None:
-        """在 seek 或循环回绕时，将 VTS 表情状态同步至 ``motion_time`` 应有的激活集合。"""
-        desired: dict[str, ExpressionEvent] = {}
-        for ev in self._expressions_sorted:
-            if skip_exact_at is not None and abs(ev.time - skip_exact_at) <= 1e-6:
-                continue
-            if ev.time > motion_time + 1e-6:
-                break
-            if ev.active:
-                desired[ev.expression] = ev
-            else:
-                desired.pop(ev.expression, None)
+        scrub_fade_time: float = 0.12,
+    ) -> dict[str, ExpressionEvent]:
+        """按差集将 VTS 表情状态精确同步至 ``sampled_t``，并预标历史事件为已消费防重播。
 
-        to_deactivate = sorted(self._active_expressions - set(desired.keys()))
+        - ``to_deactivate``：仅关闭本引擎已开启但目标时刻不再激活的表情（绝不触碰用户手动打开的换装/配饰）；
+        - ``to_activate``：仅开启目标时刻应激活但当前未激活的表情（已开启的零冗余重发）。
+        """
+        fade = max(0.0, min(2.0, float(scrub_fade_time)))
+        desired = compute_active_expressions_at_time(track, sampled_t)
+        desired_keys = set(desired.keys())
+
+        to_deactivate = sorted(self._active_expressions - desired_keys)
         for expr_name in to_deactivate:
             await self._emit_expression(
                 ExpressionEvent(
-                    time=max(0.0, motion_time),
+                    time=max(0.0, sampled_t),
                     expression=expr_name,
                     active=False,
-                    fade_time=0.15,
+                    fade_time=fade,
                 )
             )
 
-        for expr_name, ev in desired.items():
-            if expr_name not in self._active_expressions:
-                await self._emit_expression(
-                    ExpressionEvent(
-                        time=max(0.0, motion_time),
-                        expression=expr_name,
-                        active=True,
-                        fade_time=ev.fade_time,
-                    )
+        to_activate = sorted(desired_keys - self._active_expressions)
+        for expr_name in to_activate:
+            await self._emit_expression(
+                ExpressionEvent(
+                    time=max(0.0, sampled_t),
+                    expression=expr_name,
+                    active=True,
+                    fade_time=fade,
                 )
+            )
+
+        self._mark_events_consumed_up_to(track, sampled_t)
+        return desired
 
     async def _deactivate_all_expressions(self) -> None:
         if not self._active_expressions:

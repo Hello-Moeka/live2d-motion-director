@@ -3086,6 +3086,65 @@ class DirectorRuntime:
         )
         return self._playback
 
+    async def _reconcile_expressions_at_time(
+        self,
+        track: MotionTrack,
+        sampled_t: float,
+        *,
+        fade_time_override: float | None = 0.12,
+    ) -> None:
+        """按时间升序回溯重放 <= sampled_t 的表情事件，以差集精准开关 VTS 表情并预标已消费历史事件。"""
+        protected = {p.lower() for p in self._active_calibration.protected_expressions}
+        desired_active: dict[str, ExpressionEvent] = {}
+
+        for ev in sorted(
+            track.expression_events,
+            key=lambda item: (item.time, 1 if item.active else 0),
+        ):
+            if ev.time > sampled_t:
+                break
+            resolved = self._resolve_expression_file(ev.expression)
+            if resolved is None:
+                continue
+            if resolved.lower() in protected or ev.expression.strip().lower() in protected:
+                continue
+            if ev.active:
+                desired_active[resolved] = ev
+            else:
+                desired_active.pop(resolved, None)
+
+        # 预标 <= sampled_t 的历史表情与热键 ID，杜绝从中间起播或 seek 后狂闪历史旧事件
+        self._triggered_expr_ids = {ev.id for ev in track.expression_events if ev.time <= sampled_t}
+        self._triggered_hotkey_ids = {hk.id for hk in track.hotkey_events if hk.time <= sampled_t}
+
+        if not self._vts_status.connected or self._vts_client is None:
+            return
+
+        current_active = set(self._active_expressions)
+        desired_keys = set(desired_active.keys())
+        to_deactivate = current_active - desired_keys
+        to_activate = desired_keys - current_active
+
+        for expr_file in sorted(to_deactivate):
+            if expr_file.lower() in protected:
+                continue
+            await self.trigger_expression(
+                expr_file,
+                active=False,
+                fade_time=fade_time_override if fade_time_override is not None else 0.12,
+                from_playback=True,
+            )
+
+        for expr_file in sorted(to_activate):
+            ev = desired_active[expr_file]
+            fade = fade_time_override if fade_time_override is not None else ev.fade_time
+            await self.trigger_expression(
+                expr_file,
+                active=True,
+                fade_time=fade,
+                from_playback=True,
+            )
+
     async def play(self, req: PlaybackPlayRequest) -> PlaybackStateResponse:
         async with self._playback_lock:
             track = self.store.load_motion_track(req.project_id)
@@ -3098,8 +3157,6 @@ class DirectorRuntime:
             await self._cancel_playback_task_unlocked()
 
             self._playback_track = track
-            self._triggered_expr_ids.clear()
-            self._triggered_hotkey_ids.clear()
 
             duration = track.duration
             is_looping = req.is_looping if req.is_looping is not None else self._playback.is_looping
@@ -3120,6 +3177,10 @@ class DirectorRuntime:
             )
             av_offset = req.av_offset_ms if req.av_offset_ms is not None else self._playback.av_offset_ms
             clock_mode = req.clock_mode or self._playback.clock_mode
+
+            # 起播前先回溯同步 start_t 处的真实 VTS 表情状态并预标已消费历史事件
+            sampled_start = max(0.0, start_t + av_offset / 1000.0)
+            await self._reconcile_expressions_at_time(track, sampled_start, fade_time_override=0.12)
 
             self._playback_epoch += 1
             epoch = self._playback_epoch
@@ -3166,6 +3227,10 @@ class DirectorRuntime:
             if self._playback.state == "paused" and self._playback.project_id and self._playback_track is not None:
                 await self._cancel_playback_task_unlocked()
                 start_t = self._playback.current_time
+                sampled_t = max(0.0, start_t + self._playback.av_offset_ms / 1000.0)
+                await self._reconcile_expressions_at_time(
+                    self._playback_track, sampled_t, fade_time_override=0.12
+                )
                 self._playback_epoch += 1
                 epoch = self._playback_epoch
                 self._commit_playback(state="playing", countdown_remaining=0.0)
@@ -3194,6 +3259,10 @@ class DirectorRuntime:
             track = self._playback_track
             if project_id and (track is None or self._playback.project_id != project_id):
                 track = self.store.load_motion_track(project_id)
+                if track is not None:
+                    synced = self._sync_track_events_with_script(project_id, track=track)
+                    if synced is not None:
+                        track = synced
                 self._playback_track = track
 
             duration = track.duration if track is not None else self._playback.duration
@@ -3209,17 +3278,28 @@ class DirectorRuntime:
                 duration=round(duration, 4),
             )
 
-            # Scrubbing 单帧实时推流至 VTS（优先使用 sync.player 亚帧线性插值）
+            # Scrubbing 单帧实时推流与 VTS 表情状态回溯同步
+            sampled_t = max(0.0, clamped_t + self._playback.av_offset_ms / 1000.0)
             if req.preview_vts and track is not None:
-                sampled_t = max(0.0, clamped_t + self._playback.av_offset_ms / 1000.0)
                 sample_fn = _try_import_attr("live2d_director.sync.player", "sample_track_frame")
                 frame = sample_fn(track, sampled_t) if callable(sample_fn) else track.frame_at_time(sampled_t)
                 if frame is not None:
                     await self._inject_motion_frame(frame)
+                await self._reconcile_expressions_at_time(track, sampled_t, fade_time_override=0.12)
+            elif track is not None:
+                # 即使未开启单帧推流，仍保持已消费事件集合与目标时刻一致
+                self._triggered_expr_ids = {
+                    ev.id for ev in track.expression_events if ev.time <= sampled_t
+                }
+                self._triggered_hotkey_ids = {
+                    hk.id for hk in track.hotkey_events if hk.time <= sampled_t
+                }
 
             if was_playing and track is not None:
-                self._triggered_expr_ids.clear()
-                self._triggered_hotkey_ids.clear()
+                if not req.preview_vts:
+                    await self._reconcile_expressions_at_time(
+                        track, sampled_t, fade_time_override=0.12
+                    )
                 self._playback_epoch += 1
                 epoch = self._playback_epoch
                 self._playback_task = asyncio.create_task(
@@ -3391,8 +3471,10 @@ class DirectorRuntime:
                         base_time = self._playback.loop_start
                         play_origin = now
                         cur_t = base_time
-                        self._triggered_expr_ids.clear()
-                        self._triggered_hotkey_ids.clear()
+                        loop_sampled_t = max(0.0, base_time + self._playback.av_offset_ms / 1000.0)
+                        await self._reconcile_expressions_at_time(
+                            track, loop_sampled_t, fade_time_override=0.12
+                        )
                     else:
                         if epoch != self._playback_epoch:
                             return

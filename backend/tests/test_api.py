@@ -1383,3 +1383,86 @@ def test_health_hardware_profile_pure_cpu_none_gpu_fields(
         assert hw["cpu_cores"] == 4
         assert hw["ram_gb"] == pytest.approx(8.0)
         assert hw["recommended_separator_backend"] == "spectral_center"
+
+
+@pytest.mark.asyncio
+async def test_seek_and_mid_play_reconcile_vts_expressions_and_respect_protected(
+    tmp_path: Path,
+) -> None:
+    """回归验证时间轴拖动 seek / 中间起播 / 循环回跳均按差集精准回溯 VTS 表情且不碰受保护换装、不狂闪历史热键。"""
+    from live2d_director.api.models import PlaybackPlayRequest, PlaybackSeekRequest
+
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    pid = await _prepare_analyzed_project(runtime, "表情回溯同步测试")
+
+    async with MockVTSServer(host="127.0.0.1", port=0) as mock_vts:
+        st = await runtime.connect_vts(ws_url=mock_vts.url)
+        assert st.connected is True
+
+        # MockVTSServer 默认有 smile.exp3.json / blush.exp3.json / sad.exp3.json
+        # 将 sad.exp3.json 设为受保护常驻/换装表情并手动预先激活，验证拖动时间轴绝不关闭它
+        cal = runtime.get_vts_calibration().calibration
+        await runtime.update_vts_calibration(
+            cal.model_copy(update={"protected_expressions": ["sad.exp3.json"]})
+        )
+        assert await runtime.trigger_expression("sad.exp3.json", active=True) is True
+
+        # 构造时间线：
+        # 0.20s 开启 smile，0.55s 关闭 smile；0.60s 开启 blush，1.10s 关闭 blush；0.30s 有历史热键 hk_wave
+        script = runtime.store.load_script(pid)
+        assert script is not None
+        timeline_script = script.model_copy(
+            update={
+                "expressions": [
+                    ExpressionEvent(id="exp_a_on", time=0.20, expression="smile.exp3.json", active=True),
+                    ExpressionEvent(id="exp_a_off", time=0.55, expression="smile.exp3.json", active=False),
+                    ExpressionEvent(id="exp_b_on", time=0.60, expression="blush.exp3.json", active=True),
+                    ExpressionEvent(id="exp_b_off", time=1.10, expression="blush.exp3.json", active=False),
+                ],
+                "hotkeys": [
+                    HotkeyEvent(id="hk_early", time=0.30, hotkey_id="hk_wave", label="挥手"),
+                ],
+            }
+        )
+        await runtime.update_script_and_recompute(pid, timeline_script)
+
+        # 1. seek 到 0.40s（表情 A 开启后、关闭前）-> 自动激活 smile
+        mock_vts.expression_activations.clear()
+        await runtime.seek(PlaybackSeekRequest(project_id=pid, time_sec=0.40, preview_vts=True))
+        assert [
+            (a["expressionFile"], a["active"]) for a in mock_vts.expression_activations
+        ] == [("smile.exp3.json", True)]
+
+        # 同一区间内再次拖动到 0.45s -> smile 已处于激活态，零冗余 RPC
+        mock_vts.expression_activations.clear()
+        await runtime.seek(PlaybackSeekRequest(project_id=pid, time_sec=0.45, preview_vts=True))
+        assert mock_vts.expression_activations == []
+
+        # 2. 继续 seek 到 0.80s（表情 B 激活区间）-> 自动关闭 smile 并激活 blush
+        mock_vts.expression_activations.clear()
+        await runtime.seek(PlaybackSeekRequest(project_id=pid, time_sec=0.80, preview_vts=True))
+        assert [
+            (a["expressionFile"], a["active"]) for a in mock_vts.expression_activations
+        ] == [("smile.exp3.json", False), ("blush.exp3.json", True)]
+
+        # 3. 拖回 0.0s（所有表情之前）-> 自动关闭 blush，且绝不关闭受保护的 sad.exp3.json
+        mock_vts.expression_activations.clear()
+        await runtime.seek(PlaybackSeekRequest(project_id=pid, time_sec=0.0, preview_vts=True))
+        assert [
+            (a["expressionFile"], a["active"]) for a in mock_vts.expression_activations
+        ] == [("blush.exp3.json", False)]
+        assert "sad.exp3.json" in runtime._active_expressions
+
+        # 4. 从中间时刻 0.75s 直接起播 -> 直接激活 blush，不重放已关闭的 smile 与 0.30s 历史热键
+        mock_vts.expression_activations.clear()
+        mock_vts.triggered_hotkeys.clear()
+        await runtime.play(PlaybackPlayRequest(project_id=pid, start_time=0.75))
+        await asyncio.sleep(0.08)
+        assert [
+            (a["expressionFile"], a["active"]) for a in mock_vts.expression_activations
+        ] == [("blush.exp3.json", True)]
+        assert mock_vts.triggered_hotkeys == []
+
+        await runtime.stop_playback()
+        await runtime.disconnect_vts()
