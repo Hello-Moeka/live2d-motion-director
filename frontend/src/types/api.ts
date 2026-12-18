@@ -157,6 +157,21 @@ export interface CalibrationStateResponse {
   parameters: CalibrationParameterMeta[];
 }
 
+export interface ModelCalibrationPreset {
+  id: string;
+  name: string;
+  model_name: string;
+  model_id: string;
+  calibration: ModelCalibration;
+  updated_at: string;
+}
+
+export interface CalibrationPresetListResponse {
+  current_model_name: string;
+  current_model_id: string;
+  presets: ModelCalibrationPreset[];
+}
+
 export interface WaveformPeaks {
   sample_rate: number;
   duration: number;
@@ -392,14 +407,17 @@ export interface ConfigBundle {
   app_config: Record<string, unknown>;
   vts_calibrations: Record<string, ModelCalibration>;
   custom_presets: CustomGlobalPreset[];
+  model_calibration_presets?: ModelCalibrationPreset[];
 }
 
 export interface ConfigBundleImportResponse {
   imported_calibrations: number;
   imported_presets: number;
+  imported_calibration_presets?: number;
   config: PublicConfig;
   calibration: CalibrationStateResponse;
   presets: StylePresetInfo[];
+  calibration_presets?: ModelCalibrationPreset[];
 }
 
 export interface ScriptUpdateResponse {
@@ -438,8 +456,7 @@ export type SelectedTimelineItem =
   | { kind: 'gesture'; id: string }
   | { kind: 'gaze'; id: string }
   | { kind: 'expression'; id: string }
-  | { kind: 'hotkey'; id: string }
-  | null;
+  | { kind: 'hotkey'; id: string };
 
 export interface WSEventEnvelope {
   type: 'hello' | 'pong' | 'job_progress' | 'vts_status' | 'playback_state';

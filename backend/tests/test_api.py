@@ -13,6 +13,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from live2d_director.api.app import create_app
+from live2d_director.api.models import SaveCalibrationPresetRequest
 from live2d_director.api.runtime import DirectorRuntime
 from live2d_director.config import AppSettings
 from live2d_director.schemas import (
@@ -850,3 +851,100 @@ async def test_vts_expression_missing_651_protection_and_locked_skip(tmp_path: P
         assert len(mock_vts.expression_activations) == acts_before_lock
 
         await runtime.disconnect_vts()
+
+
+@pytest.mark.asyncio
+async def test_model_calibration_presets_crud_apply_and_bundle_roundtrip(tmp_path: Path) -> None:
+    """验证基于 Live2D 模型名的适配预设 CRUD、同名覆盖、优先排序、apply 热刷新 VTS 与配置包导入导出。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+
+    async with MockVTSServer(host="127.0.0.1", port=0, model_name="HiYori Pro") as mock_vts:
+        status = await runtime.connect_vts(ws_url=mock_vts.url)
+        assert status.connected is True
+
+        # 1. 保存另一模型的预设 + 当前模型（HiYori Pro）的预设
+        other_preset = runtime.save_vts_calibration_preset(
+            SaveCalibrationPresetRequest(
+                name="其他模型预设",
+                model_name="OtherAvatar",
+            )
+        )
+        assert other_preset.model_name == "OtherAvatar"
+
+        cal_state = runtime.get_vts_calibration()
+        tuned_cal = cal_state.calibration.model_copy(
+            update={
+                "visual_center": cal_state.calibration.visual_center.model_copy(
+                    update={"gaze_x": 0.3, "gaze_y": 0.1, "head_x": 5.0, "link_head_to_gaze": True}
+                ),
+                "protected_expressions": ["coat.exp3.json"],
+            }
+        )
+
+        hiyori_preset = runtime.save_vts_calibration_preset(
+            SaveCalibrationPresetRequest(
+                name="HiYori Pro · 唱歌机位",
+                model_name="HiYori Pro",
+                calibration=tuned_cal,
+            )
+        )
+        # 同 (model_name, name) 再次保存应覆盖更新而非重复新增
+        hiyori_preset_v2 = runtime.save_vts_calibration_preset(
+            SaveCalibrationPresetRequest(
+                name="HiYori Pro · 唱歌机位",
+                model_name="HiYori Pro",
+                calibration=tuned_cal,
+            )
+        )
+        assert hiyori_preset_v2.id == hiyori_preset.id
+
+        # 2. 列表应把匹配当前模型名 HiYori Pro 的预设排在首位
+        listed = runtime.list_vts_calibration_presets()
+        assert listed.current_model_name == "HiYori Pro"
+        assert len(listed.presets) == 2
+        assert listed.presets[0].id == hiyori_preset.id
+
+        # 3. 先重置当前校准，再 apply 该模型预设，验证立即热更新 VTS 并推送预览帧
+        await runtime.reset_vts_calibration()
+        mock_vts.injected_frames.clear()
+        applied = await runtime.apply_vts_calibration_preset(hiyori_preset.id)
+        assert applied.calibration.visual_center.gaze_x == 0.3
+        assert applied.calibration.protected_expressions == ["coat.exp3.json"]
+        assert len(mock_vts.injected_frames) >= 1
+        assert abs(mock_vts.injected_frames[-1].values["EyeLeftX"] - 0.3) < 0.05
+
+        # 4. 导出 ConfigBundle 包含 model_calibration_presets；删除后导入可完整恢复
+        bundle = runtime.export_config_bundle()
+        assert len(bundle.model_calibration_presets) == 2
+        assert runtime.delete_vts_calibration_preset(hiyori_preset.id) is True
+        assert len(runtime.list_vts_calibration_presets().presets) == 1
+
+        imp = await runtime.import_config_bundle(bundle)
+        assert imp.imported_calibration_presets == 2
+        assert len(runtime.list_vts_calibration_presets().presets) == 2
+
+        await runtime.disconnect_vts()
+
+
+def test_model_calibration_presets_http_routes(tmp_path: Path) -> None:
+    """验证 /api/vts/calibration/presets HTTP 路由 CRUD 与 404 处理。"""
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        r_list = client.get("/api/vts/calibration/presets")
+        assert r_list.status_code == 200
+        assert r_list.json()["presets"] == []
+
+        r_create = client.post(
+            "/api/vts/calibration/presets",
+            json={"name": "星奈 · 杂谈机位", "model_name": "星奈"},
+        )
+        assert r_create.status_code == 201
+        preset_id = r_create.json()["id"]
+
+        r_apply = client.post(f"/api/vts/calibration/presets/{preset_id}/apply")
+        assert r_apply.status_code == 200
+
+        assert client.post("/api/vts/calibration/presets/not_exist/apply").status_code == 404
+        assert client.delete(f"/api/vts/calibration/presets/{preset_id}").status_code == 200
+        assert client.delete(f"/api/vts/calibration/presets/{preset_id}").status_code == 404

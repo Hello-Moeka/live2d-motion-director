@@ -30,6 +30,7 @@ from live2d_director.schemas import (
     JobProgress,
     JobStatus,
     ModelCalibration,
+    ModelCalibrationPreset,
     MotionFrame,
     MotionTrack,
     ParameterRangeOverride,
@@ -314,15 +315,30 @@ def test_protected_items_default_seed_custom_preset_and_config_bundle() -> None:
         director_instruction="副歌柔和微笑不要频繁甩头",
         created_at="2026-12-17T16:00:00Z",
     )
+    model_preset = ModelCalibrationPreset(
+        id="cal_preset_hiyori",
+        name="Hiyori · 唱歌机位",
+        model_name="Hiyori",
+        model_id="m01",
+        calibration=cal,
+        updated_at="2026-12-18T15:00:00Z",
+    )
     bundle = ConfigBundle(
         version="1.0",
         exported_at="2026-12-17T16:00:00Z",
         app_config={"vts_ws_url": "ws://127.0.0.1:8001", "llm_model": "gpt-4o-mini"},
         vts_calibrations={"m01": cal},
         custom_presets=[custom_preset],
+        model_calibration_presets=[model_preset],
     )
     restored = ConfigBundle.model_validate_json(bundle.model_dump_json())
     assert restored.version == "1.0"
     assert restored.vts_calibrations["m01"].protected_hotkeys == ["hk-coat-toggle"]
     assert restored.custom_presets[0].id == "custom_live_v1"
     assert restored.custom_presets[0].style.lipsync_gain == pytest.approx(1.35)
+    assert len(restored.model_calibration_presets) == 1
+    assert restored.model_calibration_presets[0].model_name == "Hiyori"
+    assert restored.model_calibration_presets[0].calibration.protected_expressions == [
+        "jacket_off.exp3.json",
+        "glasses.exp3.json",
+    ]

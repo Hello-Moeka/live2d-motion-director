@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录版本变更。
 
+## [Unreleased]
+
+### Added
+- **时间轴多选框选、成组平移与键盘快捷删除**：
+  - 工具栏新增「指针 / 选框 (`M`)」模式切换，支持选框模式、`Shift` 拖拽或轨道空白拖拽跨情绪/动作视线/表情热键 3 大轨道实时高亮框选，支持 `Ctrl/Cmd + 点击` 加选反选与多选成组同步平移（边界钳位 `[0, duration]`）。
+  - 全局支持 `Delete` / `Backspace` 批量删除选中事件（严格放行输入框与可编辑区域防误删）及 `Esc` 清空选区；右侧栏选中编辑与多选批量操作卡片置顶于 Tab 之上，跨「模型适配 / 视觉中心」Tab 仍可直接编辑与删除。
+- **多场景上下文右键菜单 (`TimelineContextMenu.tsx`)**：
+  - 覆盖 4 类上下文场景（事件块/胶囊、各轨道空白精确时间戳快速添加/清空、顶部时间标尺栏循环点/全曲缩放、带选区空白批量删除），具备自动视口防溢出定位。
+- **基于 Live2D 模型名的适配预设**：
+  - 新增 `ModelCalibrationPreset` Schema 与 `data/vts_calibration_presets.json` 持久化，支持 `/api/vts/calibration/presets` CRUD 及 `/apply` 即时热更新 VTS，并完整纳入 `ConfigBundle` 配置包导入导出。
+  - 前端「模型适配 / 视觉中心」面板顶部新增「Live2D 模型专属适配预设」管理卡，当前模型预设自动置顶高亮，其他模型预设折叠可借用。
+
+### Changed
+- 开源协议切换为 **GNU Affero General Public License v3.0 (AGPL-3.0)**。
+- 后端自动化测试扩充至 **172 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

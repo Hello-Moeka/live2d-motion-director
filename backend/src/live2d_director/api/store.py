@@ -18,6 +18,7 @@ from live2d_director.schemas import (
     CustomGlobalPreset,
     JobProgress,
     ModelCalibration,
+    ModelCalibrationPreset,
     MotionTrack,
     PerformanceScript,
     ProjectMeta,
@@ -79,6 +80,10 @@ class ProjectStore:
     @property
     def vts_calibration_path(self) -> Path:
         return self.settings.data_dir / "vts_calibration.json"
+
+    @property
+    def vts_calibration_presets_path(self) -> Path:
+        return self.settings.data_dir / "vts_calibration_presets.json"
 
     @property
     def custom_presets_path(self) -> Path:
@@ -427,4 +432,70 @@ class ProjectStore:
             existing_map[validated.id] = validated
             count += 1
         self._write_custom_presets(list(existing_map.values()))
+        return count
+
+    def list_calibration_presets(self) -> list[ModelCalibrationPreset]:
+        """读取 `data/vts_calibration_presets.json` 中全部基于 Live2D 模型名的适配预设。"""
+        if not self.vts_calibration_presets_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.vts_calibration_presets_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        items: list[ModelCalibrationPreset] = []
+        for entry in raw:
+            try:
+                items.append(ModelCalibrationPreset.model_validate(entry))
+            except Exception:
+                continue
+        return items
+
+    def _write_calibration_presets(self, presets: list[ModelCalibrationPreset]) -> None:
+        payload = [p.model_dump(mode="json") for p in presets]
+        _atomic_write_text(
+            self.vts_calibration_presets_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+    def get_calibration_preset(self, preset_id: str) -> ModelCalibrationPreset | None:
+        for item in self.list_calibration_presets():
+            if item.id == preset_id:
+                return item
+        return None
+
+    def save_calibration_preset(self, preset: ModelCalibrationPreset) -> ModelCalibrationPreset:
+        """按 `(model_name, name)` 覆盖更新或新建持久化保存模型适配预设。"""
+        items = self.list_calibration_presets()
+        validated = ModelCalibrationPreset.model_validate(preset.model_dump(mode="python"))
+        target_key = (validated.model_name.strip().lower(), validated.name.strip().lower())
+        replaced = False
+        for idx, existing in enumerate(items):
+            existing_key = (existing.model_name.strip().lower(), existing.name.strip().lower())
+            if existing.id == validated.id or existing_key == target_key:
+                # 覆盖同名预设时保留原 ID，避免前端引用跳变
+                validated = validated.model_copy(update={"id": existing.id})
+                items[idx] = validated
+                replaced = True
+                break
+        if not replaced:
+            items.insert(0, validated)
+        self._write_calibration_presets(items)
+        return validated
+
+    def delete_calibration_preset(self, preset_id: str) -> bool:
+        items = self.list_calibration_presets()
+        next_items = [p for p in items if p.id != preset_id]
+        if len(next_items) == len(items):
+            return False
+        self._write_calibration_presets(next_items)
+        return True
+
+    def merge_calibration_presets(self, incoming: list[ModelCalibrationPreset]) -> int:
+        """导入合并基于模型名的适配预设（按 id 或 (model_name, name) 合并覆盖）。"""
+        count = 0
+        for item in incoming:
+            self.save_calibration_preset(item)
+            count += 1
         return count

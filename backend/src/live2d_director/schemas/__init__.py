@@ -35,6 +35,7 @@ from live2d_director.schemas.vts import (
     VTS_CUSTOM_PARAM_NAME_PATTERN,
     CustomParameterSpec,
     ModelCalibration,
+    ModelCalibrationPreset,
     ParameterBindingCheckItem,
     ParameterRangeOverride,
     VisualCenterConfig,
@@ -64,6 +65,7 @@ __all__ = [
     "ParameterRangeOverride",
     "VisualCenterConfig",
     "ModelCalibration",
+    "ModelCalibrationPreset",
     "ENHANCED_CUSTOM_PARAMETERS",
     "ENHANCED_CUSTOM_PARAMETER_MAP",
     # audio

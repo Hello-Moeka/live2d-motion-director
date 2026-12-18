@@ -10,6 +10,7 @@ import { VTSDrawer } from './components/VTSDrawer';
 import { EventSocket, api } from './services/api';
 import type {
   AudioMode,
+  CalibrationPresetListResponse,
   CalibrationStateResponse,
   ConfigBundle,
   JobProgress,
@@ -106,10 +107,13 @@ export const App: React.FC = () => {
   const [vtsCapabilities, setVtsCapabilities] = useState<VTSModelCapabilities | null>(null);
   const [checklist, setChecklist] = useState<ParameterBindingCheckItem[]>([]);
   const [calibrationState, setCalibrationState] = useState<CalibrationStateResponse | null>(null);
+  const [calibrationPresets, setCalibrationPresets] =
+    useState<CalibrationPresetListResponse | null>(null);
   const [playback, setPlayback] = useState<PlaybackState>(DEFAULT_PLAYBACK);
 
   const [activeJob, setActiveJob] = useState<JobProgress | null>(null);
-  const [selectedItem, setSelectedItem] = useState<SelectedTimelineItem>(null);
+  const [selectedItems, setSelectedItems] = useState<SelectedTimelineItem[]>([]);
+  const [toolMode, setToolMode] = useState<'pointer' | 'marquee'>('pointer');
   const [vtsDrawerOpen, setVtsDrawerOpen] = useState(false);
   const [llmModalOpen, setLlmModalOpen] = useState(false);
 
@@ -162,7 +166,7 @@ export const App: React.FC = () => {
         setMode(state.meta.mode);
         setSeparateVocals(state.meta.separate_vocals);
         setActiveJob(state.active_job);
-        setSelectedItem(null);
+        setSelectedItems([]);
         setPlayback((prev) => ({
           ...prev,
           project_id: projectId,
@@ -185,7 +189,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     void (async () => {
       try {
-        const [health, cfg, presetList, vtsSt, caps, checkList, calState, pb, projList] =
+        const [health, cfg, presetList, vtsSt, caps, checkList, calState, calPresets, pb, projList] =
           await Promise.all([
             api.getHealth(),
             api.getConfig(),
@@ -194,6 +198,7 @@ export const App: React.FC = () => {
             api.getVtsCapabilities(false),
             api.getBindingChecklist(),
             api.getVtsCalibration(),
+            api.listVtsCalibrationPresets(),
             api.getPlaybackStatus(),
             api.listProjects(),
           ]);
@@ -204,6 +209,7 @@ export const App: React.FC = () => {
         setVtsCapabilities(caps);
         setChecklist(checkList);
         setCalibrationState(calState);
+        setCalibrationPresets(calPresets);
         setPlayback(pb);
         setProjects(projList);
         if (projList.length > 0) {
@@ -502,17 +508,107 @@ export const App: React.FC = () => {
     setPlayback(next);
   };
 
-  // 全局空格键暂停 / 播放（位于输入控件内时不拦截）
+  const handleDeleteItems = useCallback(
+    (items: SelectedTimelineItem[]) => {
+      const curScript = project?.script;
+      if (!curScript || items.length === 0) return;
+      const emoIds = new Set(items.filter((i) => i.kind === 'emotion').map((i) => i.id));
+      const gesIds = new Set(items.filter((i) => i.kind === 'gesture').map((i) => i.id));
+      const gazIds = new Set(items.filter((i) => i.kind === 'gaze').map((i) => i.id));
+      const expIds = new Set(items.filter((i) => i.kind === 'expression').map((i) => i.id));
+      const hkIds = new Set(items.filter((i) => i.kind === 'hotkey').map((i) => i.id));
+
+      handleUpdateScript({
+        ...curScript,
+        source: 'manual',
+        emotions: curScript.emotions.filter((e) => !emoIds.has(e.id)),
+        gestures: curScript.gestures.filter((g) => !gesIds.has(g.id)),
+        gaze: curScript.gaze.filter((g) => !gazIds.has(g.id)),
+        expressions: curScript.expressions.filter((e) => !expIds.has(e.id)),
+        hotkeys: curScript.hotkeys.filter((h) => !hkIds.has(h.id)),
+      });
+      const removedKeys = new Set(items.map((i) => `${i.kind}:${i.id}`));
+      setSelectedItems((prev) => prev.filter((i) => !removedKeys.has(`${i.kind}:${i.id}`)));
+      showToast(items.length === 1 ? '已删除选中事件' : `已批量删除 ${items.length} 项事件`, 'info');
+    },
+    [handleUpdateScript, project?.script, showToast],
+  );
+
+  const handleShiftSelectedItems = useCallback(
+    (deltaSec: number) => {
+      const curScript = project?.script;
+      if (!curScript || selectedItems.length === 0) return;
+      const dur = Math.max(0.1, curScript.duration);
+      const emoIds = new Set(selectedItems.filter((i) => i.kind === 'emotion').map((i) => i.id));
+      const gesIds = new Set(selectedItems.filter((i) => i.kind === 'gesture').map((i) => i.id));
+      const gazIds = new Set(selectedItems.filter((i) => i.kind === 'gaze').map((i) => i.id));
+      const expIds = new Set(selectedItems.filter((i) => i.kind === 'expression').map((i) => i.id));
+      const hkIds = new Set(selectedItems.filter((i) => i.kind === 'hotkey').map((i) => i.id));
+
+      const shiftSpan = <T extends { id: string; start: number; end: number }>(item: T): T => {
+        const len = Math.max(0.1, item.end - item.start);
+        const nextStart = Math.max(0, Math.min(dur - len, item.start + deltaSec));
+        return {
+          ...item,
+          start: Number(nextStart.toFixed(3)),
+          end: Number(Math.min(dur, nextStart + len).toFixed(3)),
+        };
+      };
+
+      const shiftPoint = <T extends { id: string; time: number }>(item: T): T => ({
+        ...item,
+        time: Number(Math.max(0, Math.min(dur, item.time + deltaSec)).toFixed(3)),
+      });
+
+      handleUpdateScript({
+        ...curScript,
+        source: 'manual',
+        emotions: curScript.emotions.map((e) => (emoIds.has(e.id) ? shiftSpan(e) : e)),
+        gestures: curScript.gestures.map((g) => (gesIds.has(g.id) ? shiftSpan(g) : g)),
+        gaze: curScript.gaze.map((g) => (gazIds.has(g.id) ? shiftSpan(g) : g)),
+        expressions: curScript.expressions.map((e) => (expIds.has(e.id) ? shiftPoint(e) : e)),
+        hotkeys: curScript.hotkeys.map((h) => (hkIds.has(h.id) ? shiftPoint(h) : h)),
+      });
+    },
+    [handleUpdateScript, project?.script, selectedItems],
+  );
+
+  // 全局键盘快捷键：Space 播放/暂停、Delete/Backspace 删除选中事件、Esc 清空选区、M 切换选框工具
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl) {
-        const tag = activeEl.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
-          return;
+      const inEditable = Boolean(
+        activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
+            activeEl.isContentEditable),
+      );
+
+      if (e.key === 'Escape') {
+        if (selectedItems.length > 0) {
+          setSelectedItems([]);
         }
+        return;
       }
+
+      if (inEditable) return;
+
+      if (e.code === 'Delete' || e.code === 'Backspace') {
+        if (selectedItems.length > 0 && project?.script) {
+          e.preventDefault();
+          handleDeleteItems(selectedItems);
+        }
+        return;
+      }
+
+      if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setToolMode((prev) => (prev === 'marquee' ? 'pointer' : 'marquee'));
+        return;
+      }
+
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (!activeProjectId || !project?.has_motion) return;
       e.preventDefault();
       if (playback.state === 'playing' || playback.state === 'countdown') {
@@ -523,7 +619,16 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeProjectId, handlePause, handlePlay, playback.state, project?.has_motion]);
+  }, [
+    activeProjectId,
+    handleDeleteItems,
+    handlePause,
+    handlePlay,
+    playback.state,
+    project?.has_motion,
+    project?.script,
+    selectedItems,
+  ]);
 
   const syncBackendVolume = useCallback((effVol: number, immediate = false) => {
     if (volumeDebounceRef.current !== null) {
@@ -627,14 +732,16 @@ export const App: React.FC = () => {
   const handleConnectVts = async (wsUrl: string) => {
     const st = await api.connectVts(wsUrl);
     setVtsStatus(st);
-    const [caps, cl, cal] = await Promise.all([
+    const [caps, cl, cal, calPresets] = await Promise.all([
       api.getVtsCapabilities(false),
       api.getBindingChecklist(),
       api.getVtsCalibration(),
+      api.listVtsCalibrationPresets(),
     ]);
     setVtsCapabilities(caps);
     setChecklist(cl);
     setCalibrationState(cal);
+    setCalibrationPresets(calPresets);
     if (st.connected) {
       showToast(`已连接 VTS（${st.model_info?.model_name || wsUrl}）`, 'ok');
     } else if (st.last_error) {
@@ -645,20 +752,26 @@ export const App: React.FC = () => {
   const handleDisconnectVts = async () => {
     const st = await api.disconnectVts();
     setVtsStatus(st);
-    const cal = await api.getVtsCalibration().catch(() => null);
+    const [cal, calPresets] = await Promise.all([
+      api.getVtsCalibration().catch(() => null),
+      api.listVtsCalibrationPresets().catch(() => null),
+    ]);
     if (cal) setCalibrationState(cal);
+    if (calPresets) setCalibrationPresets(calPresets);
     showToast('已断开 VTS 连接', 'info');
   };
 
   const handleRefreshCapabilities = async () => {
-    const [caps, cl, cal] = await Promise.all([
+    const [caps, cl, cal, calPresets] = await Promise.all([
       api.getVtsCapabilities(true),
       api.getBindingChecklist(),
       api.getVtsCalibration(),
+      api.listVtsCalibrationPresets(),
     ]);
     setVtsCapabilities(caps);
     setChecklist(cl);
     setCalibrationState(cal);
+    setCalibrationPresets(calPresets);
     showToast('已刷新模型参数与表情列表', 'ok');
   };
 
@@ -712,6 +825,45 @@ export const App: React.FC = () => {
     const updated = await api.resetVtsCalibration();
     setCalibrationState(updated);
     showToast('已恢复当前模型默认参数范围与视觉中心', 'ok');
+  };
+
+  const handleSaveModelCalibrationPreset = async (payload: {
+    name: string;
+    model_name: string;
+  }) => {
+    try {
+      const saved = await api.saveVtsCalibrationPreset({
+        name: payload.name,
+        model_name: payload.model_name,
+        calibration: calibrationState?.calibration,
+      });
+      const latest = await api.listVtsCalibrationPresets();
+      setCalibrationPresets(latest);
+      showToast(`已保存模型适配预设「${saved.name}」（模型：${saved.model_name}）`, 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存模型适配预设失败', 'error');
+    }
+  };
+
+  const handleApplyModelCalibrationPreset = async (presetId: string) => {
+    try {
+      const updated = await api.applyVtsCalibrationPreset(presetId);
+      setCalibrationState(updated);
+      showToast('已应用模型适配预设并同步刷新 VTS', 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '应用模型适配预设失败', 'error');
+    }
+  };
+
+  const handleDeleteModelCalibrationPreset = async (presetId: string) => {
+    try {
+      await api.deleteVtsCalibrationPreset(presetId);
+      const latest = await api.listVtsCalibrationPresets();
+      setCalibrationPresets(latest);
+      showToast('已删除模型适配预设', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除模型适配预设失败', 'error');
+    }
   };
 
   const handleSwitchVtsMode = async (driverMode: VTSDriverMode) => {
@@ -838,8 +990,10 @@ export const App: React.FC = () => {
       setConfig(res.config);
       setCalibrationState(res.calibration);
       setPresets(res.presets);
+      const calPresets = await api.listVtsCalibrationPresets().catch(() => null);
+      if (calPresets) setCalibrationPresets(calPresets);
       showToast(
-        `配置包导入成功：已恢复 ${res.imported_calibrations} 套模型校准与 ${res.imported_presets} 套自定义预设`,
+        `配置包导入成功：已恢复 ${res.imported_calibrations} 套模型校准、${res.imported_calibration_presets ?? 0} 套模型适配预设与 ${res.imported_presets} 套自定义风格预设`,
         'ok',
       );
     } catch (err) {
@@ -931,8 +1085,11 @@ export const App: React.FC = () => {
           curves={curves}
           capabilities={vtsCapabilities}
           playback={playback}
-          selectedItem={selectedItem}
-          onSelectItem={setSelectedItem}
+          selectedItems={selectedItems}
+          onSelectItems={setSelectedItems}
+          onDeleteItems={handleDeleteItems}
+          toolMode={toolMode}
+          onChangeToolMode={setToolMode}
           onUpdateScript={handleUpdateScript}
           onSeek={handleSeek}
           onUpdateLoop={(s, e, en) => void handleUpdateLoop(s, e, en)}
@@ -942,8 +1099,10 @@ export const App: React.FC = () => {
           script={project?.script ?? null}
           presets={presets}
           capabilities={vtsCapabilities}
-          selectedItem={selectedItem}
-          onClearSelection={() => setSelectedItem(null)}
+          selectedItems={selectedItems}
+          onClearSelection={() => setSelectedItems([])}
+          onDeleteItems={handleDeleteItems}
+          onShiftSelectedItems={handleShiftSelectedItems}
           onUpdateScript={handleUpdateScript}
           onStyleChange={handleStyleChange}
           onApplyPreset={handleApplyPreset}
@@ -953,9 +1112,13 @@ export const App: React.FC = () => {
           lastRecomputeMs={lastRecomputeMs}
           vtsConnected={vtsStatus.connected}
           calibrationState={calibrationState}
+          calibrationPresets={calibrationPresets}
           onUpdateCalibration={handleUpdateCalibration}
           onPreviewCalibrationParam={handlePreviewCalibrationParam}
           onResetCalibration={handleResetCalibration}
+          onSaveModelPreset={handleSaveModelCalibrationPreset}
+          onApplyModelPreset={handleApplyModelCalibrationPreset}
+          onDeleteModelPreset={handleDeleteModelCalibrationPreset}
         />
       </div>
 

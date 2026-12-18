@@ -30,6 +30,7 @@ import soundfile as sf
 from live2d_director.api.events import EventHub
 from live2d_director.api.models import (
     CalibrationParameterMeta,
+    CalibrationPresetListResponse,
     CalibrationPreviewResponse,
     CalibrationStateResponse,
     ConfigBundleImportResponse,
@@ -44,6 +45,7 @@ from live2d_director.api.models import (
     PlaybackStateResponse,
     PreviewCurvesResponse,
     PublicConfigResponse,
+    SaveCalibrationPresetRequest,
     ScriptUpdateResponse,
     StylePresetInfo,
     VTSTestPulseResponse,
@@ -70,6 +72,7 @@ from live2d_director.schemas import (
     JobProgress,
     JobStatus,
     ModelCalibration,
+    ModelCalibrationPreset,
     MotionFrame,
     MotionTrack,
     MusicSection,
@@ -774,10 +777,11 @@ class DirectorRuntime:
             app_config=safe_app_cfg,
             vts_calibrations=self.store.load_all_calibrations(),
             custom_presets=self.store.list_custom_presets(),
+            model_calibration_presets=self.store.list_calibration_presets(),
         )
 
     async def import_config_bundle(self, bundle: ConfigBundle) -> ConfigBundleImportResponse:
-        """导入配置包：合并非密钥应用配置、多模型校准档案与自定义全局预设，并热刷新 VTS。"""
+        """导入配置包：合并非密钥应用配置、多模型校准档案、自定义全局预设与模型适配预设，并热刷新 VTS。"""
         app_cfg = bundle.app_config or {}
         update_payload: dict[str, Any] = {}
         allowed_map = (
@@ -799,6 +803,7 @@ class DirectorRuntime:
 
         imported_cals = self.store.merge_calibrations(bundle.vts_calibrations)
         imported_presets = self.store.merge_custom_presets(bundle.custom_presets)
+        imported_cal_presets = self.store.merge_calibration_presets(bundle.model_calibration_presets)
 
         # 热刷新当前 VTS 模型校准
         active_cal = self.store.get_calibration(self._resolve_active_model_id())
@@ -813,9 +818,11 @@ class DirectorRuntime:
         return ConfigBundleImportResponse(
             imported_calibrations=imported_cals,
             imported_presets=imported_presets,
+            imported_calibration_presets=imported_cal_presets,
             config=self.get_public_config(),
             calibration=self.get_vts_calibration(),
             presets=self.list_all_presets(),
+            calibration_presets=self.list_vts_calibration_presets().presets,
         )
 
     async def test_llm_connection(self, req: LLMTestRequest | None = None) -> LLMTestResponse:
@@ -1231,6 +1238,59 @@ class DirectorRuntime:
             applied_values=overrides_map,
             sent_to_vts=sent,
         )
+
+    def _resolve_active_model_name(self) -> str:
+        info = self._vts_capabilities.model_info
+        if self._vts_status.connected and info.model_loaded and info.model_name.strip():
+            return info.model_name.strip()
+        return "默认模型"
+
+    def list_vts_calibration_presets(self) -> CalibrationPresetListResponse:
+        """返回按「匹配当前 Live2D 模型名优先 + 更新时间倒序」排序的全部模型适配预设。"""
+        cur_name = self._resolve_active_model_name()
+        cur_id = self._resolve_active_model_id()
+        cur_name_lower = cur_name.lower()
+        items = self.store.list_calibration_presets()
+        items.sort(
+            key=lambda item: (
+                0 if item.model_name.strip().lower() == cur_name_lower else 1,
+                -(datetime.fromisoformat(item.updated_at).timestamp() if item.updated_at else 0.0),
+            )
+        )
+        return CalibrationPresetListResponse(
+            current_model_name=cur_name,
+            current_model_id=cur_id,
+            presets=items,
+        )
+
+    def save_vts_calibration_preset(
+        self, req: SaveCalibrationPresetRequest
+    ) -> ModelCalibrationPreset:
+        """按 Live2D 模型名保存或覆盖一条模型适配预设。"""
+        model_name = (req.model_name or "").strip() or self._resolve_active_model_name()
+        model_id = (req.model_id or "").strip() or self._resolve_active_model_id()
+        cal = req.calibration or self.get_vts_calibration().calibration
+        preset = ModelCalibrationPreset(
+            id=f"mcal_{uuid4().hex[:8]}",
+            name=req.name.strip(),
+            model_name=model_name,
+            model_id=model_id,
+            calibration=cal.model_copy(update={"model_id": model_id}),
+            updated_at=datetime.now(UTC).isoformat(),
+        )
+        return self.store.save_calibration_preset(preset)
+
+    async def apply_vts_calibration_preset(self, preset_id: str) -> CalibrationStateResponse:
+        """一键应用指定模型适配预设到当前模型校准，热更新 mapper 并即时推流 VTS 预览帧。"""
+        preset = self.store.get_calibration_preset(preset_id)
+        if preset is None:
+            raise KeyError(f"模型适配预设不存在: {preset_id}")
+        target_model_id = self._resolve_active_model_id()
+        applied_cal = preset.calibration.model_copy(update={"model_id": target_model_id})
+        return await self.update_vts_calibration(applied_cal, apply_neutral_preview=True)
+
+    def delete_vts_calibration_preset(self, preset_id: str) -> bool:
+        return self.store.delete_calibration_preset(preset_id)
 
     async def reset_vts_calibration(self) -> CalibrationStateResponse:
         async with self._vts_lock:

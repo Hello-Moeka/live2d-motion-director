@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   BookmarkPlus,
+  CheckSquare,
   Crosshair,
   Dices,
   Sliders,
@@ -8,6 +11,7 @@ import {
   Star,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   ModelCalibrationPanel,
@@ -20,6 +24,7 @@ import {
 } from '../constants/labels';
 import type {
   AudioMode,
+  CalibrationPresetListResponse,
   CalibrationStateResponse,
   EmotionLabel,
   GazeTarget,
@@ -36,8 +41,10 @@ interface RightInspectorProps {
   script: PerformanceScript | null;
   presets: StylePresetInfo[];
   capabilities: VTSModelCapabilities | null;
-  selectedItem: SelectedTimelineItem;
+  selectedItems: SelectedTimelineItem[];
   onClearSelection: () => void;
+  onDeleteItems: (items: SelectedTimelineItem[]) => void;
+  onShiftSelectedItems: (deltaSec: number) => void;
   onUpdateScript: (next: PerformanceScript) => void;
   onStyleChange: (nextStyle: StyleControls) => void;
   onApplyPreset: (preset: StylePresetInfo) => void;
@@ -52,6 +59,7 @@ interface RightInspectorProps {
   lastRecomputeMs: number | null;
   vtsConnected: boolean;
   calibrationState: CalibrationStateResponse | null;
+  calibrationPresets: CalibrationPresetListResponse | null;
   onUpdateCalibration: (
     next: ModelCalibration,
     boundaryPreview?: CalibrationBoundaryPreview,
@@ -62,6 +70,9 @@ interface RightInspectorProps {
     extraValues?: Record<string, number>,
   ) => void;
   onResetCalibration: () => Promise<void>;
+  onSaveModelPreset: (payload: { name: string; model_name: string }) => Promise<void>;
+  onApplyModelPreset: (presetId: string) => Promise<void>;
+  onDeleteModelPreset: (presetId: string) => Promise<void>;
 }
 
 const STYLE_SLIDERS: Array<{
@@ -163,8 +174,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   script,
   presets,
   capabilities,
-  selectedItem,
+  selectedItems,
   onClearSelection,
+  onDeleteItems,
+  onShiftSelectedItems,
   onUpdateScript,
   onStyleChange,
   onApplyPreset,
@@ -174,9 +187,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   lastRecomputeMs,
   vtsConnected,
   calibrationState,
+  calibrationPresets,
   onUpdateCalibration,
   onPreviewCalibrationParam,
   onResetCalibration,
+  onSaveModelPreset,
+  onApplyModelPreset,
+  onDeleteModelPreset,
 }) => {
   const [activeTab, setActiveTab] = useState<'style' | 'calibration'>('style');
   const [showSavePreset, setShowSavePreset] = useState(false);
@@ -186,6 +203,79 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const style = script?.style ?? null;
   const builtinPresets = presets.filter((p) => !p.is_custom);
   const customPresets = presets.filter((p) => p.is_custom);
+  const selectedItem = selectedItems.length === 1 ? selectedItems[0] : null;
+
+  const renderMultiSelectBatchCard = () => {
+    if (!script || selectedItems.length <= 1) return null;
+    const counts = {
+      emotion: selectedItems.filter((i) => i.kind === 'emotion').length,
+      gesture: selectedItems.filter((i) => i.kind === 'gesture').length,
+      gaze: selectedItems.filter((i) => i.kind === 'gaze').length,
+      expression: selectedItems.filter((i) => i.kind === 'expression').length,
+      hotkey: selectedItems.filter((i) => i.kind === 'hotkey').length,
+    };
+    const parts: string[] = [];
+    if (counts.emotion) parts.push(`情绪 ${counts.emotion}`);
+    if (counts.gesture) parts.push(`动作 ${counts.gesture}`);
+    if (counts.gaze) parts.push(`视线 ${counts.gaze}`);
+    if (counts.expression) parts.push(`表情 ${counts.expression}`);
+    if (counts.hotkey) parts.push(`热键 ${counts.hotkey}`);
+
+    return (
+      <div className="rounded-xl border border-sky-400/55 bg-[#0c1628] p-3 space-y-2.5 shadow-lg">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-200">
+            <CheckSquare className="h-3.5 w-3.5 text-sky-400" />
+            <span>已多选 {selectedItems.length} 项事件</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClearSelection}
+            className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-studio-elevated hover:text-slate-100"
+            title="取消选择 (Esc)"
+          >
+            <X className="h-3 w-3" /> Esc
+          </button>
+        </div>
+
+        <div className="text-[10px] text-sky-300/85">{parts.join(' · ')}</div>
+
+        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => onShiftSelectedItems(-0.2)}
+            className="flex items-center justify-center gap-1 rounded-md border border-studio-border bg-studio-elevated py-1 text-slate-200 hover:border-sky-400/60 hover:text-sky-200 transition"
+          >
+            <ArrowLeft className="h-3 w-3" /> 前移 0.2s
+          </button>
+          <button
+            type="button"
+            onClick={() => onShiftSelectedItems(0.2)}
+            className="flex items-center justify-center gap-1 rounded-md border border-studio-border bg-studio-elevated py-1 text-slate-200 hover:border-sky-400/60 hover:text-sky-200 transition"
+          >
+            后移 0.2s <ArrowRight className="h-3 w-3" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => onDeleteItems(selectedItems)}
+            className="flex items-center justify-center gap-1 rounded-md border border-rose-500/55 bg-rose-500/18 py-1.5 font-semibold text-rose-200 hover:bg-rose-500/30 transition"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> 批量删除 (Del)
+          </button>
+          <button
+            type="button"
+            onClick={onClearSelection}
+            className="flex items-center justify-center gap-1 rounded-md border border-studio-border bg-studio-elevated py-1.5 text-slate-300 hover:bg-slate-700 transition"
+          >
+            取消选择 (Esc)
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const renderEventEditor = () => {
     if (!script || !selectedItem) return null;
@@ -717,19 +807,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       </div>
 
       <div className="flex-1 space-y-4 p-3.5">
+        {/* 跨标签页始终可见：多选批量操作卡片或单选事件属性编辑器 */}
+        {renderMultiSelectBatchCard()}
+        {renderEventEditor()}
+
         {activeTab === 'calibration' ? (
           <ModelCalibrationPanel
             calibrationState={calibrationState}
+            calibrationPresets={calibrationPresets}
             capabilities={capabilities}
             vtsConnected={vtsConnected}
             onUpdateCalibration={onUpdateCalibration}
             onPreviewParam={onPreviewCalibrationParam}
             onResetCalibration={onResetCalibration}
+            onSaveModelPreset={onSaveModelPreset}
+            onApplyModelPreset={onApplyModelPreset}
+            onDeleteModelPreset={onDeleteModelPreset}
           />
         ) : (
           <>
-            {/* 选中时间轴事件属性编辑器 */}
-            {renderEventEditor()}
 
         {!style ? (
           <div className="rounded-xl border border-dashed border-studio-border p-6 text-center text-xs text-studio-muted">

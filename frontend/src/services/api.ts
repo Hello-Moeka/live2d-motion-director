@@ -1,5 +1,6 @@
 import type {
   AudioMode,
+  CalibrationPresetListResponse,
   CalibrationStateResponse,
   ConfigBundle,
   ConfigBundleImportResponse,
@@ -7,6 +8,7 @@ import type {
   JobProgress,
   LLMTestResponse,
   ModelCalibration,
+  ModelCalibrationPreset,
   ParameterBindingCheckItem,
   PerformanceScript,
   PlaybackState,
@@ -163,6 +165,27 @@ export const api = {
     requestJson<CalibrationStateResponse>('/api/vts/calibration/reset', {
       method: 'POST',
     }),
+  listVtsCalibrationPresets: () =>
+    requestJson<CalibrationPresetListResponse>('/api/vts/calibration/presets'),
+  saveVtsCalibrationPreset: (payload: {
+    name: string;
+    model_name?: string;
+    model_id?: string;
+    calibration?: ModelCalibration;
+  }) =>
+    requestJson<ModelCalibrationPreset>('/api/vts/calibration/presets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  applyVtsCalibrationPreset: (presetId: string) =>
+    requestJson<CalibrationStateResponse>(`/api/vts/calibration/presets/${presetId}/apply`, {
+      method: 'POST',
+    }),
+  deleteVtsCalibrationPreset: (presetId: string) =>
+    requestJson<{ deleted: boolean; preset_id: string }>(
+      `/api/vts/calibration/presets/${presetId}`,
+      { method: 'DELETE' },
+    ),
 
   // Projects
   listProjects: () => requestJson<ProjectMeta[]>('/api/projects'),

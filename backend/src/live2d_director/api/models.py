@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from live2d_director.schemas import (
     AudioMode,
     ModelCalibration,
+    ModelCalibrationPreset,
     PerformanceScript,
     StyleControls,
     VTSDriverMode,
@@ -198,14 +199,33 @@ class CalibrationPreviewResponse(BaseModel):
     sent_to_vts: bool
 
 
+class CalibrationPresetListResponse(BaseModel):
+    """按 Live2D 模型名保存的模型适配预设列表响应。"""
+
+    current_model_name: str
+    current_model_id: str
+    presets: list[ModelCalibrationPreset] = Field(default_factory=list)
+
+
+class SaveCalibrationPresetRequest(BaseModel):
+    """保存或覆盖基于 Live2D 模型名的适配预设请求体。"""
+
+    name: str = Field(..., min_length=1, max_length=100)
+    model_name: str | None = Field(default=None, max_length=120)
+    model_id: str | None = None
+    calibration: ModelCalibration | None = None
+
+
 class ConfigBundleImportResponse(BaseModel):
     """导入配置包后的合并统计与最新状态快照。"""
 
     imported_calibrations: int
     imported_presets: int
+    imported_calibration_presets: int = 0
     config: PublicConfigResponse
     calibration: CalibrationStateResponse
     presets: list[StylePresetInfo]
+    calibration_presets: list[ModelCalibrationPreset] = Field(default_factory=list)
 
 
 class CreateProjectRequest(BaseModel):

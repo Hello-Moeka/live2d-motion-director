@@ -1,17 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
+  Check,
   ChevronDown,
   ChevronRight,
   Crosshair,
   Eye,
+  FolderHeart,
   Link2,
   Lock,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-react';
 import type {
   CalibrationParameterMeta,
+  CalibrationPresetListResponse,
   CalibrationStateResponse,
   ModelCalibration,
   ParameterRangeOverride,
@@ -37,6 +42,7 @@ export interface CalibrationBoundaryPreview {
 
 interface ModelCalibrationPanelProps {
   calibrationState: CalibrationStateResponse | null;
+  calibrationPresets: CalibrationPresetListResponse | null;
   capabilities: VTSModelCapabilities | null;
   vtsConnected: boolean;
   onUpdateCalibration: (
@@ -49,6 +55,9 @@ interface ModelCalibrationPanelProps {
     extraValues?: Record<string, number>,
   ) => void;
   onResetCalibration: () => Promise<void>;
+  onSaveModelPreset: (payload: { name: string; model_name: string }) => Promise<void>;
+  onApplyModelPreset: (presetId: string) => Promise<void>;
+  onDeleteModelPreset: (presetId: string) => Promise<void>;
 }
 
 const GROUP_ORDER: Array<{ key: 'mouth' | 'eyes' | 'body'; title: string }> = [
@@ -68,21 +77,39 @@ function roundStep(v: number, step: number): number {
 
 export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
   calibrationState,
+  calibrationPresets,
   capabilities,
   vtsConnected,
   onUpdateCalibration,
   onPreviewParam,
   onResetCalibration,
+  onSaveModelPreset,
+  onApplyModelPreset,
+  onDeleteModelPreset,
 }) => {
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     mouth: true,
     eyes: true,
     body: false,
     protection: true,
+    otherModels: false,
   });
   const [linkEyes, setLinkEyes] = useState(true);
   const [liveBoundaryPreview, setLiveBoundaryPreview] = useState(true);
   const [resetting, setResetting] = useState(false);
+
+  const detectedModelName =
+    (vtsConnected && capabilities?.model_info?.model_loaded && capabilities.model_info.model_name) ||
+    calibrationPresets?.current_model_name ||
+    '默认模型';
+  const [presetModelName, setPresetModelName] = useState(detectedModelName);
+  const [presetName, setPresetName] = useState(detectedModelName);
+  const [savingModelPreset, setSavingModelPreset] = useState(false);
+
+  useEffect(() => {
+    setPresetModelName(detectedModelName);
+    setPresetName(detectedModelName);
+  }, [detectedModelName]);
 
   const padRef = useRef<HTMLDivElement | null>(null);
   const draggingPadRef = useRef(false);
@@ -280,8 +307,176 @@ export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
   const discoveredExprs = capabilities?.expressions ?? [];
   const discoveredHks = capabilities?.hotkeys ?? [];
 
+  const allModelPresets = calibrationPresets?.presets ?? [];
+  const curModelKey = detectedModelName.trim().toLowerCase();
+  const currentModelPresets = allModelPresets.filter(
+    (p) => p.model_name.trim().toLowerCase() === curModelKey,
+  );
+  const otherModelPresets = allModelPresets.filter(
+    (p) => p.model_name.trim().toLowerCase() !== curModelKey,
+  );
+
+  const handleSaveModelPresetClick = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetName = presetName.trim() || detectedModelName;
+    const targetModel = presetModelName.trim() || detectedModelName;
+    setSavingModelPreset(true);
+    try {
+      await onSaveModelPreset({ name: targetName, model_name: targetModel });
+    } finally {
+      setSavingModelPreset(false);
+    }
+  };
+
   return (
     <div className="space-y-4 text-xs">
+      {/* 0. 基于 Live2D 模型名的专属适配预设管理卡 */}
+      <section className="rounded-xl border border-fuchsia-500/35 bg-[#130e1c] p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-semibold text-fuchsia-200">
+            <FolderHeart className="h-3.5 w-3.5 text-fuchsia-400" />
+            <span>Live2D 模型专属适配预设</span>
+          </div>
+          <span className="rounded-full border border-fuchsia-400/35 bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] text-fuchsia-200 truncate max-w-[120px]">
+            {detectedModelName}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveModelPresetClick} className="space-y-1.5">
+          {!vtsConnected && (
+            <div className="flex items-center gap-1.5">
+              <span className="w-14 shrink-0 text-[10px] text-studio-muted">模型名称</span>
+              <input
+                type="text"
+                value={presetModelName}
+                onChange={(e) => setPresetModelName(e.target.value)}
+                placeholder="手动输入 Live2D 模型名"
+                className="flex-1 rounded border border-studio-border bg-[#090d15] px-2 py-1 text-[11px] text-slate-100 focus:border-fuchsia-400 focus:outline-none"
+              />
+            </div>
+          )}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={presetName}
+              onChange={(e) => setPresetName(e.target.value)}
+              placeholder={`${detectedModelName} · 唱歌机位`}
+              className="flex-1 rounded border border-studio-border bg-[#090d15] px-2 py-1 text-[11px] text-slate-100 focus:border-fuchsia-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={savingModelPreset}
+              className="flex shrink-0 items-center gap-1 rounded-md bg-fuchsia-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-fuchsia-400 disabled:opacity-50 transition"
+              title="将当前视觉中心 + 16项参数 Min/Max + 换装保护锁保存为此 Live2D 模型专属预设"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              <span>{savingModelPreset ? '保存中' : '保存预设'}</span>
+            </button>
+          </div>
+        </form>
+
+        {/* 当前模型专属预设（置顶高亮） */}
+        {currentModelPresets.length > 0 ? (
+          <div className="space-y-1">
+            <div className="text-[10px] font-medium text-fuchsia-300">
+              当前模型专属预设（{currentModelPresets.length}）
+            </div>
+            <div className="space-y-1">
+              {currentModelPresets.map((p) => (
+                <div
+                  key={p.id}
+                  className="flex items-center justify-between gap-1.5 rounded-lg border border-fuchsia-400/45 bg-fuchsia-500/12 px-2 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] font-semibold text-fuchsia-100">
+                      {p.name}
+                    </div>
+                    <div className="truncate text-[9px] text-fuchsia-300/75">
+                      {p.model_name} · 视觉中心 ({p.calibration.visual_center.gaze_x.toFixed(2)},{' '}
+                      {p.calibration.visual_center.gaze_y.toFixed(2)}) ·{' '}
+                      {Object.keys(p.calibration.overrides).length} 项参数
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onApplyModelPreset(p.id)}
+                    className="flex items-center gap-0.5 rounded bg-fuchsia-500/30 border border-fuchsia-400/50 px-2 py-0.5 text-[10px] font-medium text-fuchsia-100 hover:bg-fuchsia-500/45 transition"
+                  >
+                    <Check className="h-3 w-3" /> 应用
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteModelPreset(p.id)}
+                    className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300 transition"
+                    title="删除此模型适配预设"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="text-[10px] text-studio-muted">
+            尚未为「{detectedModelName}」保存适配预设，调好参数后点击上方「保存预设」即可随时一键复用。
+          </div>
+        )}
+
+        {/* 其他模型预设（折叠可借用） */}
+        {otherModelPresets.length > 0 && (
+          <div className="border-t border-fuchsia-500/20 pt-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                setOpenGroups((prev) => ({ ...prev, otherModels: !prev.otherModels }))
+              }
+              className="flex w-full items-center justify-between text-[10px] text-slate-300 hover:text-slate-100"
+            >
+              <span className="flex items-center gap-1">
+                {openGroups.otherModels ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                其他模型预设（{otherModelPresets.length} · 可借用至当前模型）
+              </span>
+            </button>
+            {openGroups.otherModels && (
+              <div className="mt-1.5 space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                {otherModelPresets.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-1.5 rounded-md border border-studio-border bg-[#0b0f17] px-2 py-1"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[10px] font-medium text-slate-200">
+                        {p.name}
+                      </div>
+                      <div className="truncate text-[9px] text-studio-muted">模型：{p.model_name}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onApplyModelPreset(p.id)}
+                      className="rounded border border-studio-border bg-studio-elevated px-1.5 py-0.5 text-[10px] text-slate-200 hover:border-sky-400/60 hover:text-sky-200"
+                    >
+                      应用
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteModelPreset(p.id)}
+                      className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                      title="删除预设"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 当前校准目标模型条 */}
       <div className="flex items-center justify-between rounded-lg border border-studio-border bg-[#0c1019] px-3 py-2">
         <div className="min-w-0">

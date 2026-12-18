@@ -60,7 +60,7 @@
 
 ### 5. 双模式 VTS 驱动、实时模型校准与本地 Web 可视化工作台
 - **双模式自适应驱动与防 651 播放容错**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；支持按 `model_id` 持久化 `ModelCalibration`（`data/vts_calibration.json`）实时热更新任意参数 `Min/Max` 范围覆写、视觉中心 XY + 头部联动微偏及换装保护锁；未覆写时对 VTS `EyeOpenLeft/Right` 保持生理上限防瞪眼；表情触发自动解析展示名/后缀并预拦截缺失文件，全链路捕获 VTS 651/652 异常绝不中断 60fps 播放，内置 0.15s 保活心跳与 0.45s 平滑归位。
-- **暗色后期多轨工作台与配置包迁移**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（顶部标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移；情绪/动作/表情轨采用 **自动多泳道装箱排版**，同时间段重叠胶囊上下错开、逐个精准可点可拖）、全局 `Space` 空格键播放/暂停、顶栏实时音量调节/一键静音与 **整体配置包一键导出/导入**（脱敏应用配置 + 全部模型校准 + 自定义全局预设，永不导出明文 API Key）、右侧双 Tab（**8 套内置预设 + 自定义全局预设** 与 **「模型适配 / 视觉中心」2D 十字准星 / 参数边界预览 / 换装保护锁**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
+- **暗色后期多轨工作台与配置包迁移**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（顶部标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移；情绪/动作/表情轨采用 **自动多泳道装箱排版**；支持 **选框工具 (`M`) / `Shift` 拖拽跨轨框选多选**、**成组同步平移**、**4 类上下文右键菜单** 及跨 Tab 顶部多选批量编辑条）、全局快捷键（`Space` 播放/暂停、`Delete`/`Backspace` 批量删除、`Esc` 清空选区、`M` 切换选框）、顶栏实时音量调节/一键静音与 **整体配置包一键导出/导入**（脱敏应用配置 + 全部模型校准 + 按模型名适配预设 + 自定义全局预设，永不导出明文 API Key）、右侧双 Tab（**8 套内置预设 + 自定义全局预设** 与 **「模型适配 / 视觉中心」按 Live2D 模型名专属适配预设 / 2D 十字准星 / 参数边界预览 / 换装保护锁**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
 
 ---
 
@@ -151,7 +151,7 @@ npm install
 1. 浏览器访问 **`http://127.0.0.1:5173`**，确认左栏本地加速徽标（`GPU ASR 就绪` / `Demucs 就绪`），点击顶栏 **VTS 状态胶囊** 连接本机 VTube Studio（首次请在 VTS 内点击 **Allow**）。
 2. 新建工程，在左栏上传音频（干声或带伴奏混音），选择 **演说** 或 **唱歌** 模式（混音可开启「人声/伴奏分离」）；**无需手写台本**（可选展开折叠台本区补充精确歌词或插入 `[微笑]`、`[深情]`、`[闭眼]`、`[wink]` 等标签）。
 3. 点击 **一键分析音频**，本地 GPU 自动完成人声分离、60fps 声学/节拍提取与 ASR 自动听写对齐（可一键将识别文本导入台本区）；可按需填写 **附加导演提示词** 或点选快捷人设芯片，再点击 **本地导演编排** 或 **LLM 智能导演编排**。
-4. 在中央 6 轨时间轴顶部标尺栏使用滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移；重叠事件自动多泳道展开不遮挡）、按 `Space` 随时播放/暂停、在顶栏调节实时音量；在右栏切换 **8 套内置预设（推荐首选 `user_tuned_singing`）**、将调好的参数 **存为自定义全局预设**，或切到 **「模型适配 / 视觉中心」** Tab 拖动 2D 十字准星、微调参数 Min/Max 与锁定换装/常驻表情；顶栏支持一键导出/导入整套配置包。
+4. 在中央 6 轨时间轴顶部标尺栏使用滚轮以光标为锚点缩放（`Shift + 滚轮` 横向平移；重叠事件自动多泳道展开不遮挡），可用 **`M` 选框工具 / `Shift` 拖拽** 框选多个事件成组平移、按 **`Delete`/`Backspace`** 批量删除、右键轨道/事件/标尺呼出快捷菜单，按 `Space` 随时播放/暂停、在顶栏调节实时音量；在右栏切换 **8 套内置预设（推荐首选 `user_tuned_singing`）**、将调好的参数 **存为自定义全局预设**，或切到 **「模型适配 / 视觉中心」** Tab 按 Live2D 模型名保存/切换多套专属适配预设、拖动 2D 十字准星、微调参数 Min/Max 与锁定换装/常驻表情；顶栏支持一键导出/导入整套配置包。
 5. 开启顶栏 **3 秒预备拍倒计时**，配合 OBS 按下录屏并启动同步播放；如需校准音画偏移，参考 [VTube Studio 双模式配置与 OBS 录制指南](docs/VTS_SETUP.md)。
 
 ---
@@ -191,7 +191,7 @@ npm install
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
 - **系统、预设与配置包**：`GET /api/health`（返回 7 项 `engines` 与 4 项 `capabilities`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/config/export-bundle`、`POST /api/config/import-bundle`、`GET /api/presets`、`POST /api/presets/custom`、`DELETE /api/presets/custom/{preset_id}`
-- **VTS 控制、模型校准与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`、`GET / PUT /api/vts/calibration`、`POST /api/vts/calibration/{preview,reset}`
+- **VTS 控制、模型校准与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`、`GET / PUT /api/vts/calibration`、`POST /api/vts/calibration/{preview,reset}`、`GET / POST /api/vts/calibration/presets`、`POST /api/vts/calibration/presets/{preset_id}/apply`、`DELETE /api/vts/calibration/presets/{preset_id}`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek,volume}`、`PATCH /api/playback/settings`、`WS /ws/events`
 
@@ -215,6 +215,7 @@ live2d-motion-director/
 │   ├── runtime_config.json             # 本机配置（VTS URL、LLM 设置等）
 │   ├── vts_token.json                  # VTS 插件鉴权 Token
 │   ├── vts_calibration.json            # 按 model_id 保存的参数 Min/Max、视觉中心与换装保护锁
+│   ├── vts_calibration_presets.json    # 按 Live2D 模型名保存的多套可复用适配预设
 │   ├── custom_presets.json             # 用户保存的跨项目自定义全局预设
 │   ├── projects/                       # 各工程元数据、音频、分析缓存、剧本与轨迹
 │   └── cache/                          # FFmpeg 标准化音频与 CUDA 人声分离 SHA256 缓存
@@ -234,7 +235,7 @@ live2d-motion-director/
     ├── package.json                    # React 18 + Vite 6 + TypeScript + Tailwind CSS 配置
     ├── vite.config.ts                  # /api 与 /ws 开发代理配置
     └── src/
-        ├── components/                 # TopBar、LeftSidebar、TimelineEditor、RightInspector、ModelCalibrationPanel、VTSDrawer、LLMSettingsModal
+        ├── components/                 # TopBar、LeftSidebar、TimelineEditor、TimelineContextMenu、RightInspector、ModelCalibrationPanel、VTSDrawer、LLMSettingsModal
         ├── services/                   # REST / WebSocket 客户端封装
         └── types/                      # 前后端对齐 TypeScript 类型定义
 ```
@@ -246,7 +247,7 @@ live2d-motion-director/
 所有后端自动化测试均内置合成音频与本地异步 `MockVTSServer`，**无需启动实体 VTube Studio 或联网下载模型**即可运行：
 
 ```powershell
-# 后端单元测试与静态代码检查（当前套件共 170 项测试）
+# 后端单元测试与静态代码检查（当前套件共 172 项测试）
 cd backend
 uv run --no-sync pytest -v
 uv run --no-sync ruff check src tests

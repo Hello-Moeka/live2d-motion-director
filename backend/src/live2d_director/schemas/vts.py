@@ -195,6 +195,19 @@ class ModelCalibration(BaseModel):
     )
 
 
+class ModelCalibrationPreset(BaseModel):
+    """按 Live2D 模型名保存的可复用适配预设（视觉中心 + 参数范围 + 保护锁）。"""
+
+    id: str = Field(..., min_length=1, description="适配预设唯一 ID")
+    name: str = Field(..., min_length=1, max_length=100, description="预设显示名称")
+    model_name: str = Field(default="默认模型", min_length=1, description="绑定的 Live2D 模型名称")
+    model_id: str = Field(default="", description="可选记录的 VTS model_id")
+    calibration: ModelCalibration = Field(
+        default_factory=ModelCalibration, description="包含视觉中心、参数 Min/Max 与保留表情保护锁的校准数据"
+    )
+    updated_at: str = Field(default="", description="最近更新 ISO 时间戳")
+
+
 # 独立九轴 + VBridger 精细口型增强模式的全部自定义参数规范
 ENHANCED_CUSTOM_PARAMETERS: tuple[CustomParameterSpec, ...] = (
     CustomParameterSpec(

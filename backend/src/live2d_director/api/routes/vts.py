@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from live2d_director.api.models import (
+    CalibrationPresetListResponse,
     CalibrationPreviewRequest,
     CalibrationPreviewResponse,
     CalibrationStateResponse,
+    SaveCalibrationPresetRequest,
     VTSConnectRequest,
     VTSExpressionTriggerRequest,
     VTSHotkeyTriggerRequest,
@@ -20,6 +22,7 @@ from live2d_director.api.models import (
 from live2d_director.api.runtime import DirectorRuntime
 from live2d_director.schemas import (
     ModelCalibration,
+    ModelCalibrationPreset,
     ParameterBindingCheckItem,
     VTSConnectionStatus,
     VTSModelCapabilities,
@@ -143,3 +146,33 @@ async def preview_vts_calibration_param(
 @router.post("/calibration/reset", response_model=CalibrationStateResponse)
 async def reset_vts_calibration(request: Request) -> CalibrationStateResponse:
     return await _runtime(request).reset_vts_calibration()
+
+
+@router.get("/calibration/presets", response_model=CalibrationPresetListResponse)
+async def list_vts_calibration_presets(request: Request) -> CalibrationPresetListResponse:
+    return _runtime(request).list_vts_calibration_presets()
+
+
+@router.post("/calibration/presets", response_model=ModelCalibrationPreset, status_code=201)
+async def save_vts_calibration_preset(
+    body: SaveCalibrationPresetRequest, request: Request
+) -> ModelCalibrationPreset:
+    return _runtime(request).save_vts_calibration_preset(body)
+
+
+@router.post("/calibration/presets/{preset_id}/apply", response_model=CalibrationStateResponse)
+async def apply_vts_calibration_preset(
+    preset_id: str, request: Request
+) -> CalibrationStateResponse:
+    try:
+        return await _runtime(request).apply_vts_calibration_preset(preset_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/calibration/presets/{preset_id}")
+async def delete_vts_calibration_preset(preset_id: str, request: Request) -> dict[str, Any]:
+    deleted = _runtime(request).delete_vts_calibration_preset(preset_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"模型适配预设不存在: {preset_id}")
+    return {"deleted": True, "preset_id": preset_id}

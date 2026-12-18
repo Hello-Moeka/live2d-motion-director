@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, model_validator
 
 from live2d_director.schemas.audio import AudioMode
-from live2d_director.schemas.vts import ModelCalibration
+from live2d_director.schemas.vts import ModelCalibration, ModelCalibrationPreset
 
 
 def _short_id(prefix: str) -> str:
@@ -187,4 +187,7 @@ class ConfigBundle(BaseModel):
     )
     custom_presets: list[CustomGlobalPreset] = Field(
         default_factory=list, description="用户保存的全局自定义表演预设列表"
+    )
+    model_calibration_presets: list[ModelCalibrationPreset] = Field(
+        default_factory=list, description="按 Live2D 模型名保存的适配预设列表"
     )
