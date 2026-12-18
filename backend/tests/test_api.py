@@ -948,3 +948,62 @@ def test_model_calibration_presets_http_routes(tmp_path: Path) -> None:
         assert client.post("/api/vts/calibration/presets/not_exist/apply").status_code == 404
         assert client.delete(f"/api/vts/calibration/presets/{preset_id}").status_code == 200
         assert client.delete(f"/api/vts/calibration/presets/{preset_id}").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_playback_state_seq_monotonic_and_pause_anti_rollback(tmp_path: Path) -> None:
+    """验证 state_seq 单调递增、pause 彻底终止后台循环且绝不被旧循环广播回滚为 playing。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    wav_bytes = _make_wav_bytes(2.0)
+
+    meta = runtime.store.create_project(name="暂停防回滚测试", mode="speech")
+    runtime.store.save_audio(meta.project_id, "demo.wav", wav_bytes)
+    job = await runtime.start_analyze_job(meta.project_id)
+    for _ in range(120):
+        cur = runtime.get_job(job.job_id)
+        if cur is not None and cur.status.value == "completed":
+            break
+        await asyncio.sleep(0.03)
+
+    from live2d_director.api.models import PlaybackPlayRequest
+
+    # 记录所有通过 EventHub 广播出去的 playback_state 事件
+    broadcasted: list[dict[str, object]] = []
+    orig_broadcast = runtime.hub.broadcast
+
+    async def spy_broadcast(event_type: str, data: dict[str, object]) -> None:
+        if event_type == "playback_state":
+            broadcasted.append(dict(data))
+        await orig_broadcast(event_type, data)
+
+    runtime.hub.broadcast = spy_broadcast  # type: ignore[method-assign]
+
+    st_play = await runtime.play(PlaybackPlayRequest(project_id=meta.project_id, start_time=0.0))
+    assert st_play.state == "playing"
+    assert st_play.state_seq >= 1
+    await asyncio.sleep(0.08)
+
+    # 触发 pause：验证后台任务彻底终止、state_seq 严格递增、后续等待 120ms 内绝无 playing 回滚广播
+    st_pause = await runtime.pause_playback()
+    assert st_pause.state == "paused"
+    assert st_pause.state_seq > st_play.state_seq
+    assert runtime._playback_task is None
+    pause_seq = st_pause.state_seq
+
+    await asyncio.sleep(0.12)
+    assert runtime.get_playback_state().state == "paused"
+    after_pause_events = [ev for ev in broadcasted if int(ev.get("state_seq", 0)) > pause_seq]
+    assert after_pause_events == []
+
+    # 所有已广播事件的 state_seq 必须严格单调递增
+    seqs = [int(ev["state_seq"]) for ev in broadcasted]
+    assert seqs == sorted(seqs)
+    assert len(set(seqs)) == len(seqs)
+
+    # 再次在已暂停状态下幂等调用 pause，仍保持 paused 且 seq 递增
+    st_pause2 = await runtime.pause_playback()
+    assert st_pause2.state == "paused"
+    assert st_pause2.state_seq > pause_seq
+
+    await runtime.stop_playback()

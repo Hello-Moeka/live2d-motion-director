@@ -16,7 +16,13 @@
 
 ### Changed
 - 开源协议切换为 **GNU Affero General Public License v3.0 (AGPL-3.0)**。
-- 后端自动化测试扩充至 **172 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
+- 后端自动化测试扩充至 **173 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
+
+### Fixed
+- **彻底根治偶发播放无法暂停的问题**：
+  - 后端为 `PlaybackStateResponse` 引入单调递增版本号 `state_seq` 与播放代次 `_playback_epoch`，并在 60fps 推流循环中改用无阻塞发帧（`wait_response=False` + `0.15s` 超时容错），杜绝旧循环在取消间隙继续广播 `"playing"` 覆盖 `"paused"` 或因 VTS 抖动阻塞暂停。
+  - 前端统一按 `state_seq` 丢弃乱序旧帧，触发暂停/停止时同步立刻暂停本地音频并启用 320ms 防回滚保护窗与防连击重入。
+  - 修正全局 `Space` 快捷键焦点判定：仅对文本输入框放行，`input[type=range|checkbox]`（滑块/复选框）聚焦不再吞 `Space`；播控按钮点击与空格触发前主动 `blur()` 消除按钮 `keyup` 二次重播。
 
 ## [1.0.0] - 2026-12-17
 

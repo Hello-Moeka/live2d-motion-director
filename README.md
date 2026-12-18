@@ -247,7 +247,7 @@ live2d-motion-director/
 所有后端自动化测试均内置合成音频与本地异步 `MockVTSServer`，**无需启动实体 VTube Studio 或联网下载模型**即可运行：
 
 ```powershell
-# 后端单元测试与静态代码检查（当前套件共 172 项测试）
+# 后端单元测试与静态代码检查（当前套件共 173 项测试）
 cd backend
 uv run --no-sync pytest -v
 uv run --no-sync ruff check src tests

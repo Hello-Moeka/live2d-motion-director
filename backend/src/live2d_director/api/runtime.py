@@ -535,8 +535,11 @@ class DirectorRuntime:
         self._capabilities_cache: dict[str, bool] | None = None
 
         # 播放引擎状态
+        self._playback_seq: int = 0
+        self._playback_epoch: int = 0
         self._playback = PlaybackStateResponse(
             state="stopped",
+            state_seq=0,
             av_offset_ms=self.settings.audio_offset_ms,
             volume=1.0,
             countdown_seconds=self.settings.countdown_seconds,
@@ -1446,11 +1449,39 @@ class DirectorRuntime:
                 "errors": errors,
             }
 
-    async def _inject_motion_frame(self, frame: MotionFrame) -> bool:
-        """将单帧 MotionFrame 映射并推流至 VTS（未连接时安全返回 False）。"""
+    async def _inject_motion_frame(
+        self, frame: MotionFrame, *, fire_and_forget: bool = False
+    ) -> bool:
+        """将单帧 MotionFrame 映射并推流至 VTS（未连接时安全返回 False，带超时保护防卡死）。"""
         self._last_sent_frame = frame
         if not self._vts_status.connected or self._vts_client is None:
             return False
+
+        # 高频 60fps 播放循环优先无阻塞发帧（wait_response=False）并受 0.15s 超时保护，避免卡死 pause 锁
+        if fire_and_forget:
+            values: list[Any]
+            if self._vts_mapper is not None:
+                map_fn = getattr(self._vts_mapper, "map_frame", None)
+                values = map_fn(frame) if callable(map_fn) else self._fallback_map_frame(frame)
+            else:
+                values = self._fallback_map_frame(frame)
+
+            inject_fn = getattr(self._vts_client, "inject_parameters", None) or getattr(
+                self._vts_client, "inject_parameter_data", None
+            )
+            if callable(inject_fn):
+                try:
+                    sig = inspect.signature(inject_fn)
+                    if "wait_response" in sig.parameters:
+                        res = inject_fn(values, wait_response=False)
+                    else:
+                        res = inject_fn(values)
+                    if inspect.isawaitable(res):
+                        await asyncio.wait_for(res, timeout=0.15)
+                    return True
+                except Exception as exc:
+                    logger.warning("VTS 高频推流帧异常/超时（已容错忽略）: %s", exc)
+                    return False
 
         # 优先通过 streamer 单帧接口
         if self._vts_streamer is not None:
@@ -1458,27 +1489,35 @@ class DirectorRuntime:
                 self._vts_streamer, "inject_frame", None
             )
             if callable(inject_frame):
-                res = inject_frame(frame)
-                if inspect.isawaitable(res):
-                    await res
-                return True
+                try:
+                    res = inject_frame(frame)
+                    if inspect.isawaitable(res):
+                        await asyncio.wait_for(res, timeout=0.25)
+                    return True
+                except Exception as exc:
+                    logger.warning("VTS streamer 单帧注入异常/超时（已容错忽略）: %s", exc)
+                    return False
 
         # 其次通过 mapper + client.inject_parameter_data
-        values: list[Any]
+        values_sync: list[Any]
         if self._vts_mapper is not None:
             map_fn = getattr(self._vts_mapper, "map_frame", None)
-            values = map_fn(frame) if callable(map_fn) else self._fallback_map_frame(frame)
+            values_sync = map_fn(frame) if callable(map_fn) else self._fallback_map_frame(frame)
         else:
-            values = self._fallback_map_frame(frame)
+            values_sync = self._fallback_map_frame(frame)
 
         inject_fn = getattr(self._vts_client, "inject_parameter_data", None) or getattr(
             self._vts_client, "inject_parameters", None
         )
         if callable(inject_fn):
-            res = inject_fn(values)
-            if inspect.isawaitable(res):
-                await res
-            return True
+            try:
+                res = inject_fn(values_sync)
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=0.25)
+                return True
+            except Exception as exc:
+                logger.warning("VTS 参数注入异常/超时（已容错忽略）: %s", exc)
+                return False
         return False
 
     def _fallback_map_frame(self, frame: MotionFrame) -> list[dict[str, Any]]:
@@ -2762,6 +2801,14 @@ class DirectorRuntime:
     def get_playback_state(self) -> PlaybackStateResponse:
         return self._playback.model_copy(deep=True)
 
+    def _commit_playback(self, **updates: Any) -> PlaybackStateResponse:
+        """原子递增单调 state_seq 并更新当前播放状态快照。"""
+        self._playback_seq += 1
+        self._playback = self._playback.model_copy(
+            update={**updates, "state_seq": self._playback_seq}
+        )
+        return self._playback
+
     async def play(self, req: PlaybackPlayRequest) -> PlaybackStateResponse:
         async with self._playback_lock:
             track = self.store.load_motion_track(req.project_id)
@@ -2794,8 +2841,12 @@ class DirectorRuntime:
             av_offset = req.av_offset_ms if req.av_offset_ms is not None else self._playback.av_offset_ms
             clock_mode = req.clock_mode or self._playback.clock_mode
 
+            self._playback_epoch += 1
+            epoch = self._playback_epoch
+            self._playback_seq += 1
             self._playback = PlaybackStateResponse(
                 state="countdown" if (req.recording_mode and countdown_sec > 0.0) else "playing",
+                state_seq=self._playback_seq,
                 project_id=req.project_id,
                 current_time=round(start_t, 4),
                 duration=round(duration, 4),
@@ -2813,6 +2864,7 @@ class DirectorRuntime:
             self._playback_task = asyncio.create_task(
                 self._playback_loop(
                     start_t,
+                    epoch=epoch,
                     run_countdown=bool(req.recording_mode and countdown_sec > 0.0),
                 )
             )
@@ -2820,36 +2872,40 @@ class DirectorRuntime:
             return self.get_playback_state()
 
     async def pause_playback(self) -> PlaybackStateResponse:
+        # 先递增代次，使任何在途循环在进入锁前即刻停止状态修改与广播
+        self._playback_epoch += 1
         async with self._playback_lock:
-            if self._playback.state in ("playing", "countdown"):
-                await self._cancel_playback_task_unlocked()
-                self._playback = self._playback.model_copy(
-                    update={"state": "paused", "countdown_remaining": 0.0}
-                )
-                await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+            await self._cancel_playback_task_unlocked()
+            next_state = "stopped" if self._playback.state == "stopped" else "paused"
+            self._commit_playback(state=next_state, countdown_remaining=0.0)
+            await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
 
     async def resume_playback(self) -> PlaybackStateResponse:
         async with self._playback_lock:
             if self._playback.state == "paused" and self._playback.project_id and self._playback_track is not None:
+                await self._cancel_playback_task_unlocked()
                 start_t = self._playback.current_time
-                self._playback = self._playback.model_copy(update={"state": "playing", "countdown_remaining": 0.0})
-                self._playback_task = asyncio.create_task(self._playback_loop(start_t, run_countdown=False))
+                self._playback_epoch += 1
+                epoch = self._playback_epoch
+                self._commit_playback(state="playing", countdown_remaining=0.0)
+                self._playback_task = asyncio.create_task(
+                    self._playback_loop(start_t, epoch=epoch, run_countdown=False)
+                )
                 await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
 
     async def stop_playback(self) -> PlaybackStateResponse:
+        self._playback_epoch += 1
         async with self._playback_lock:
             await self._cancel_playback_task_unlocked()
-            await self._smooth_reset_to_neutral()
-            self._playback = self._playback.model_copy(
-                update={
-                    "state": "stopped",
-                    "current_time": 0.0,
-                    "countdown_remaining": 0.0,
-                }
+            self._commit_playback(
+                state="stopped",
+                current_time=0.0,
+                countdown_remaining=0.0,
             )
             await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+            await self._smooth_reset_to_neutral()
             return self.get_playback_state()
 
     async def seek(self, req: PlaybackSeekRequest) -> PlaybackStateResponse:
@@ -2867,12 +2923,10 @@ class DirectorRuntime:
             if was_playing:
                 await self._cancel_playback_task_unlocked()
 
-            self._playback = self._playback.model_copy(
-                update={
-                    "project_id": project_id,
-                    "current_time": round(clamped_t, 4),
-                    "duration": round(duration, 4),
-                }
+            self._commit_playback(
+                project_id=project_id,
+                current_time=round(clamped_t, 4),
+                duration=round(duration, 4),
             )
 
             # Scrubbing 单帧实时推流至 VTS（优先使用 sync.player 亚帧线性插值）
@@ -2886,7 +2940,11 @@ class DirectorRuntime:
             if was_playing and track is not None:
                 self._triggered_expr_ids.clear()
                 self._triggered_hotkey_ids.clear()
-                self._playback_task = asyncio.create_task(self._playback_loop(clamped_t, run_countdown=False))
+                self._playback_epoch += 1
+                epoch = self._playback_epoch
+                self._playback_task = asyncio.create_task(
+                    self._playback_loop(clamped_t, epoch=epoch, run_countdown=False)
+                )
 
             await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
@@ -2922,7 +2980,7 @@ class DirectorRuntime:
                 updates["clock_mode"] = req.clock_mode
 
             if updates:
-                self._playback = self._playback.model_copy(update=updates)
+                self._commit_playback(**updates)
                 self._persist_runtime_config()
                 await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
@@ -2941,18 +2999,20 @@ class DirectorRuntime:
     async def set_playback_volume(self, volume: float) -> PlaybackStateResponse:
         async with self._playback_lock:
             applied = self._apply_sync_engine_volume(volume)
-            self._playback = self._playback.model_copy(update={"volume": round(applied, 4)})
+            self._commit_playback(volume=round(applied, 4))
             await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
             return self.get_playback_state()
 
     async def _cancel_playback_task_unlocked(self) -> None:
-        if self._playback_task is not None and not self._playback_task.done():
-            self._playback_task.cancel()
-            try:
-                await self._playback_task
-            except asyncio.CancelledError:
-                pass
+        self._playback_epoch += 1
+        task = self._playback_task
         self._playback_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=0.5)
+            except (asyncio.CancelledError, TimeoutError):
+                pass
 
     async def _smooth_reset_to_neutral(self) -> None:
         """停止推流时在 VTS 已连接状态下执行平滑 ease-out 归位。"""
@@ -2968,14 +3028,20 @@ class DirectorRuntime:
                 name: getattr(start_frame, name) + (getattr(neutral, name) - getattr(start_frame, name)) * u
                 for name in fields
             }
-            await self._inject_motion_frame(MotionFrame(time=0.0, **blended))
+            await self._inject_motion_frame(MotionFrame(time=0.0, **blended), fire_and_forget=True)
             await asyncio.sleep(1.0 / 30.0)
         # 关闭所有残留激活表情
         for expr in list(self._active_expressions):
             await self.trigger_expression(expr, active=False, fade_time=0.25)
 
-    async def _playback_loop(self, start_time: float, *, run_countdown: bool = False) -> None:
-        """单调时钟驱动的 60fps 推流 + 30fps WebSocket 游标广播循环。"""
+    async def _playback_loop(
+        self,
+        start_time: float,
+        *,
+        epoch: int,
+        run_countdown: bool = False,
+    ) -> None:
+        """单调时钟驱动的 60fps 推流 + 30fps WebSocket 游标广播循环（带 epoch 代次防护防回滚）。"""
         fps = self.settings.fps
         frame_dt = 1.0 / fps
         broadcast_interval = 1.0 / 30.0
@@ -2986,27 +3052,35 @@ class DirectorRuntime:
             if run_countdown and self._playback.countdown_seconds > 0.0:
                 cd_start = time.perf_counter()
                 cd_total = self._playback.countdown_seconds
-                while True:
+                while epoch == self._playback_epoch:
                     elapsed_cd = time.perf_counter() - cd_start
                     rem = max(0.0, cd_total - elapsed_cd)
-                    self._playback = self._playback.model_copy(
-                        update={"state": "countdown", "countdown_remaining": round(rem, 3)}
-                    )
+                    if epoch != self._playback_epoch:
+                        return
                     now = time.perf_counter()
                     if now - last_broadcast >= broadcast_interval:
-                        await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+                        if epoch != self._playback_epoch:
+                            return
+                        snap = self._commit_playback(state="countdown", countdown_remaining=round(rem, 3))
+                        await self.hub.broadcast("playback_state", snap.model_dump(mode="json"))
                         last_broadcast = now
+                    else:
+                        self._playback = self._playback.model_copy(
+                            update={"state": "countdown", "countdown_remaining": round(rem, 3)}
+                        )
                     # 倒计时期间保持轻呼吸待机，防止 VTS 1 秒无推流超时
-                    if self._vts_status.connected:
+                    if self._vts_status.connected and epoch == self._playback_epoch:
                         idle_breath = 0.5 + 0.15 * math.sin(2.0 * math.pi * 0.25 * elapsed_cd)
                         idle_frame = MotionFrame.neutral().model_copy(update={"breath": idle_breath})
-                        await self._inject_motion_frame(idle_frame)
+                        await self._inject_motion_frame(idle_frame, fire_and_forget=True)
                     if rem <= 0.0:
                         break
                     await asyncio.sleep(frame_dt)
 
-            self._playback = self._playback.model_copy(update={"state": "playing", "countdown_remaining": 0.0})
-            await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+            if epoch != self._playback_epoch:
+                return
+            snap_play = self._commit_playback(state="playing", countdown_remaining=0.0)
+            await self.hub.broadcast("playback_state", snap_play.model_dump(mode="json"))
 
             # 2. 60fps 单调时钟主循环（支持首帧 0.45s 平滑 ease-in 与亚帧插值采样）
             sample_fn = _try_import_attr("live2d_director.sync.player", "sample_track_frame")
@@ -3015,7 +3089,7 @@ class DirectorRuntime:
             base_time = start_time
             entry_frame = self._last_sent_frame
             ease_in_sec = 0.45
-            while True:
+            while epoch == self._playback_epoch:
                 track = self._playback_track
                 if track is None:
                     break
@@ -3036,14 +3110,19 @@ class DirectorRuntime:
                         self._triggered_expr_ids.clear()
                         self._triggered_hotkey_ids.clear()
                     else:
-                        self._playback = self._playback.model_copy(
-                            update={"state": "stopped", "current_time": round(track.duration, 4)}
+                        if epoch != self._playback_epoch:
+                            return
+                        snap_stop = self._commit_playback(
+                            state="stopped",
+                            current_time=round(track.duration, 4),
+                            countdown_remaining=0.0,
                         )
+                        await self.hub.broadcast("playback_state", snap_stop.model_dump(mode="json"))
                         await self._smooth_reset_to_neutral()
-                        await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
                         break
 
-                self._playback = self._playback.model_copy(update={"current_time": round(cur_t, 4)})
+                if epoch != self._playback_epoch:
+                    return
                 sampled_t = max(0.0, cur_t + self._playback.av_offset_ms / 1000.0)
                 frame = sample_fn(track, sampled_t) if callable(sample_fn) else track.frame_at_time(sampled_t)
                 if frame is not None and self._vts_status.connected:
@@ -3051,9 +3130,11 @@ class DirectorRuntime:
                         u = elapsed_play / ease_in_sec
                         alpha = u * u * (3.0 - 2.0 * u)
                         frame = blend_fn(entry_frame, frame, alpha, time_sec=sampled_t)
-                    await self._inject_motion_frame(frame)
+                    await self._inject_motion_frame(frame, fire_and_forget=True)
                     # 准时触发离散表情与热键事件（内置保护锁拦截与异常容错，绝不中断 60fps 播放循环）
                     for ev in track.expression_events:
+                        if epoch != self._playback_epoch:
+                            return
                         if ev.id not in self._triggered_expr_ids and ev.time <= sampled_t:
                             self._triggered_expr_ids.add(ev.id)
                             await self.trigger_expression(
@@ -3063,13 +3144,22 @@ class DirectorRuntime:
                                 from_playback=True,
                             )
                     for hk in track.hotkey_events:
+                        if epoch != self._playback_epoch:
+                            return
                         if hk.id not in self._triggered_hotkey_ids and hk.time <= sampled_t:
                             self._triggered_hotkey_ids.add(hk.id)
                             await self.trigger_hotkey(hk.hotkey_id, from_playback=True)
 
+                if epoch != self._playback_epoch:
+                    return
                 if now - last_broadcast >= broadcast_interval:
-                    await self.hub.broadcast("playback_state", self._playback.model_dump(mode="json"))
+                    snap_tick = self._commit_playback(current_time=round(cur_t, 4))
+                    await self.hub.broadcast("playback_state", snap_tick.model_dump(mode="json"))
                     last_broadcast = now
+                else:
+                    self._playback = self._playback.model_copy(
+                        update={"current_time": round(cur_t, 4)}
+                    )
 
                 next_tick = play_origin + ((cur_t - base_time) + frame_dt)
                 sleep_s = next_tick - time.perf_counter()

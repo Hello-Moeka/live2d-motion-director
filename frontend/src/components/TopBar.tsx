@@ -165,7 +165,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             disabled={!canPlay}
-            onClick={isPlaying ? onPause : onPlay}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              if (isPlaying) onPause();
+              else onPlay();
+            }}
             className={`flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${
               !canPlay
                 ? 'cursor-not-allowed bg-slate-800 text-slate-500'
@@ -197,7 +201,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             disabled={!canPlay}
-            onClick={onStop}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onStop();
+            }}
             className="flex h-7 w-7 items-center justify-center rounded-md border border-studio-border bg-studio-elevated text-slate-300 hover:bg-slate-700 disabled:opacity-40 transition"
             title="停止并平滑归位模型姿态"
           >
@@ -209,7 +216,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           {/* 3s 倒计时录制模式开关 */}
           <button
             type="button"
-            onClick={onToggleRecordingMode}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleRecordingMode();
+            }}
             className={`flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
               playback.recording_mode
                 ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
@@ -226,7 +236,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           {/* 区间循环开关 */}
           <button
             type="button"
-            onClick={onToggleLoop}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleLoop();
+            }}
             className={`flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
               playback.is_looping
                 ? 'border-amber-400/60 bg-amber-400/15 text-amber-200'

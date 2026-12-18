@@ -23,15 +23,15 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-17)
 Phase: 5 of 5 (本地 Web 工作台、音画同步录制与文档完善)
 Plan: 4 of 4 in current phase
 Status: Completed (100%)
-Last activity: 2026-12-18 — 新增时间轴 `Delete`/`Backspace` 键盘删除、选框多选 (`M`) 与成组平移、4 类上下文右键菜单及按 Live2D 模型名保存/切换多套适配预设（GNU AGPL-3.0 开源发布）
+Last activity: 2026-12-18 — 根治偶发播放暂停失效（单调 `state_seq` / `_playback_epoch` 防回滚、无阻塞发帧、乐观停音与 `Space` 滑块/按钮焦点修复）并推送至 `origin/main`
 
 Progress: [██████████] 100%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时 / 眼动与模型校准 / 8 预设与多泳道 / 选框多选、右键菜单与按模型名适配预设)
-- Verification summary: `uv run --no-sync pytest -v` **172 passed (19.02s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
+- Total plans completed: 16 / 16 (+ RTX 3090 CUDA / Audio-First / LLM 流式防超时 / 眼动与模型校准 / 8 预设与多泳道 / 选框多选与按模型名预设 / 播放暂停防回滚加固)
+- Verification summary: `uv run --no-sync pytest -v` **173 passed (23.02s)**, `uv run --no-sync ruff check src tests` 0 errors, `frontend` `tsc --noEmit` & `npm run build` 0 errors, `svg-lint` 0 errors / 0 warnings
 
 **By Phase:**
 
@@ -41,7 +41,7 @@ Progress: [██████████] 100%
 | 2. 音频处理、人声分离与台本强对齐 | 3/3 | Complete | `test_audio_*` 24 passed + RTX 3090 CUDA `faster-whisper` & 进程内 `demucs` 实测通过 |
 | 3. 去人机感仿生动作与微表情引擎 | 4/4 | Complete | `test_motion_*` 32 passed（8 套预设含 `user_tuned_singing`、8–16 拍从容语汇与眼动精修） |
 | 4. 本地 + LLM 混合导演编排系统 | 2/2 | Complete | `test_director` 52 passed（4.2s 动作冷却、换装/配饰自动保护、85%–92% 镜头聚焦与流式防超时） |
-| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 10 + `test_api` 15 + 选框多选/`Delete`/4 类右键菜单/按模型名适配预设 UI |
+| 5. 本地 Web 工作台、音画同步录制与文档完善 | 4/4 | Complete | `test_sync_player` 10 + `test_api` 16 + 选框多选/右键菜单/按模型名预设/播放暂停防回滚加固 |
 
 ## Accumulated Context
 
@@ -74,5 +74,5 @@ None.
 ## Session Continuity
 
 Last session: 2026-12-18
-Stopped at: 完成时间轴键盘删除/选框多选/多场景右键菜单、按 Live2D 模型名适配预设、文档同步与 GitHub 推送
+Stopped at: 根治偶发播放无法暂停问题、同步文档并推送至 origin/main
 Resume file: None

@@ -290,6 +290,7 @@ class PlaybackStateResponse(BaseModel):
     """实时同步播放与录制状态。"""
 
     state: Literal["stopped", "countdown", "playing", "paused"] = "stopped"
+    state_seq: int = Field(default=0, ge=0, description="单调递增状态版本号，用于前端丢弃乱序旧帧")
     project_id: str | None = None
     current_time: float = 0.0
     duration: float = 0.0

@@ -44,6 +44,7 @@ const DEFAULT_VTS_STATUS: VTSConnectionStatus = {
 
 const DEFAULT_PLAYBACK: PlaybackState = {
   state: 'stopped',
+  state_seq: 0,
   project_id: null,
   current_time: 0,
   duration: 0,
@@ -57,6 +58,28 @@ const DEFAULT_PLAYBACK: PlaybackState = {
   recording_mode: false,
   clock_mode: 'browser',
 };
+
+const TEXT_INPUT_TYPES = new Set([
+  '',
+  'text',
+  'search',
+  'url',
+  'tel',
+  'email',
+  'password',
+  'number',
+]);
+
+function isTextEditableElement(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+  if (el.tagName === 'INPUT') {
+    const inputType = ((el as HTMLInputElement).type || 'text').toLowerCase();
+    return TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
 
 const VOLUME_STORAGE_KEY = 'live2d_director_volume';
 const MUTED_STORAGE_KEY = 'live2d_director_muted';
@@ -132,8 +155,38 @@ export const App: React.FC = () => {
   const volumeDebounceRef = useRef<number | null>(null);
   const calibrationDebounceRef = useRef<number | null>(null);
   const previewDebounceRef = useRef<number | null>(null);
+  const lastPlaybackSeqRef = useRef<number>(0);
+  const pauseGuardUntilRef = useRef<number>(0);
+  const playbackBusyRef = useRef<boolean>(false);
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProjectId;
+
+  const applyPlaybackState = useCallback(
+    (next: PlaybackState, options?: { force?: boolean; resetSeq?: boolean }) => {
+      const incomingSeq = typeof next.state_seq === 'number' ? next.state_seq : null;
+      if (options?.resetSeq) {
+        lastPlaybackSeqRef.current = incomingSeq ?? 0;
+        setPlayback(next);
+        return;
+      }
+      if (!options?.force) {
+        if (incomingSeq !== null && incomingSeq < lastPlaybackSeqRef.current) {
+          return;
+        }
+        if (
+          performance.now() < pauseGuardUntilRef.current &&
+          (next.state === 'playing' || next.state === 'countdown')
+        ) {
+          return;
+        }
+      }
+      if (incomingSeq !== null && incomingSeq > lastPlaybackSeqRef.current) {
+        lastPlaybackSeqRef.current = incomingSeq;
+      }
+      setPlayback(next);
+    },
+    [],
+  );
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' | 'ok' = 'info') => {
     setToast({ text, kind });
@@ -210,7 +263,7 @@ export const App: React.FC = () => {
         setChecklist(checkList);
         setCalibrationState(calState);
         setCalibrationPresets(calPresets);
-        setPlayback(pb);
+        applyPlaybackState(pb, { resetSeq: true });
         setProjects(projList);
         if (projList.length > 0) {
           await loadProject(projList[0].project_id);
@@ -233,11 +286,11 @@ export const App: React.FC = () => {
           playback_state?: PlaybackState;
         };
         if (data.vts_status) setVtsStatus(data.vts_status);
-        if (data.playback_state) setPlayback(data.playback_state);
+        if (data.playback_state) applyPlaybackState(data.playback_state, { resetSeq: true });
       } else if (ev.type === 'vts_status') {
         setVtsStatus(ev.data as unknown as VTSConnectionStatus);
       } else if (ev.type === 'playback_state') {
-        setPlayback(ev.data as unknown as PlaybackState);
+        applyPlaybackState(ev.data as unknown as PlaybackState);
       } else if (ev.type === 'job_progress') {
         const job = ev.data as unknown as JobProgress;
         if (job.project_id === activeProjectIdRef.current) {
@@ -473,13 +526,15 @@ export const App: React.FC = () => {
     [activeProjectId, loadCurves, showToast],
   );
 
-  // 播放、Scrubbing、循环与延迟补偿
+  // 播放、Scrubbing、循环与延迟补偿（防并发连击、乐观停音、版本号防旧帧回滚）
   const handlePlay = useCallback(async () => {
-    if (!activeProjectId) return;
+    if (!activeProjectId || playbackBusyRef.current) return;
+    playbackBusyRef.current = true;
+    pauseGuardUntilRef.current = 0;
     try {
       if (playback.state === 'paused' && playback.project_id === activeProjectId) {
         const next = await api.resume();
-        setPlayback(next);
+        applyPlaybackState(next, { force: true });
       } else {
         const next = await api.play({
           project_id: activeProjectId,
@@ -491,22 +546,59 @@ export const App: React.FC = () => {
           countdown_seconds: playback.recording_mode ? playback.countdown_seconds || 3 : 0,
           av_offset_ms: playback.av_offset_ms,
         });
-        setPlayback(next);
+        applyPlaybackState(next, { force: true });
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '启动播放失败', 'error');
+    } finally {
+      playbackBusyRef.current = false;
     }
-  }, [activeProjectId, playback, showToast]);
+  }, [activeProjectId, applyPlaybackState, playback, showToast]);
 
   const handlePause = useCallback(async () => {
-    const next = await api.pause();
-    setPlayback(next);
-  }, []);
+    // 瞬间同步停音 + 乐观置为 paused + 320ms 旧帧防护窗，绝不被乱序 WS 帧拉回播放
+    audioRef.current?.pause();
+    pauseGuardUntilRef.current = performance.now() + 320;
+    setPlayback((prev) => ({
+      ...prev,
+      state: prev.state === 'stopped' ? 'stopped' : 'paused',
+      countdown_remaining: 0,
+    }));
+    playbackBusyRef.current = true;
+    try {
+      const next = await api.pause();
+      applyPlaybackState(next, { force: true });
+    } catch (err) {
+      audioRef.current?.pause();
+      showToast(err instanceof Error ? `暂停同步失败：${err.message}` : '暂停请求失败', 'error');
+    } finally {
+      playbackBusyRef.current = false;
+    }
+  }, [applyPlaybackState, showToast]);
 
-  const handleStop = async () => {
-    const next = await api.stop();
-    setPlayback(next);
-  };
+  const handleStop = useCallback(async () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    pauseGuardUntilRef.current = performance.now() + 320;
+    setPlayback((prev) => ({
+      ...prev,
+      state: 'stopped',
+      current_time: 0,
+      countdown_remaining: 0,
+    }));
+    playbackBusyRef.current = true;
+    try {
+      const next = await api.stop();
+      applyPlaybackState(next, { force: true });
+    } catch (err) {
+      audioRef.current?.pause();
+      showToast(err instanceof Error ? `停止同步失败：${err.message}` : '停止请求失败', 'error');
+    } finally {
+      playbackBusyRef.current = false;
+    }
+  }, [applyPlaybackState, showToast]);
 
   const handleDeleteItems = useCallback(
     (items: SelectedTimelineItem[]) => {
@@ -573,17 +665,11 @@ export const App: React.FC = () => {
     [handleUpdateScript, project?.script, selectedItems],
   );
 
-  // 全局键盘快捷键：Space 播放/暂停、Delete/Backspace 删除选中事件、Esc 清空选区、M 切换选框工具
+  // 全局键盘快捷键：Space 播放/暂停（仅放行文本输入，滑块/复选框/按钮聚焦均不吞 Space）、Delete/Backspace 删除、Esc 清空、M 选框
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement as HTMLElement | null;
-      const inEditable = Boolean(
-        activeEl &&
-          (activeEl.tagName === 'INPUT' ||
-            activeEl.tagName === 'TEXTAREA' ||
-            activeEl.tagName === 'SELECT' ||
-            activeEl.isContentEditable),
-      );
+      const inTextInput = isTextEditableElement(activeEl);
 
       if (e.key === 'Escape') {
         if (selectedItems.length > 0) {
@@ -592,7 +678,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (inEditable) return;
+      if (inTextInput) return;
 
       if (e.code === 'Delete' || e.code === 'Backspace') {
         if (selectedItems.length > 0 && project?.script) {
@@ -610,6 +696,10 @@ export const App: React.FC = () => {
 
       if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (!activeProjectId || !project?.has_motion) return;
+      // 防止焦点停留在按钮/滑块/复选框上导致 keyup 再次触发按钮点击造成“先暂停又立刻重播”
+      if (activeEl && (activeEl.tagName === 'BUTTON' || activeEl.tagName === 'INPUT')) {
+        activeEl.blur();
+      }
       e.preventDefault();
       if (playback.state === 'playing' || playback.state === 'countdown') {
         void handlePause();
@@ -702,7 +792,7 @@ export const App: React.FC = () => {
       loop_start: playback.loop_start,
       loop_end: playback.loop_end > playback.loop_start ? playback.loop_end : dur,
     });
-    setPlayback(next);
+    applyPlaybackState(next, { force: true });
   };
 
   const handleUpdateLoop = async (loopStart: number, loopEnd: number, enableLoop = true) => {
@@ -711,7 +801,7 @@ export const App: React.FC = () => {
       loop_start: Number(loopStart.toFixed(2)),
       loop_end: Number(loopEnd.toFixed(2)),
     });
-    setPlayback(next);
+    applyPlaybackState(next, { force: true });
   };
 
   const handleToggleRecordingMode = async () => {
@@ -719,7 +809,7 @@ export const App: React.FC = () => {
       recording_mode: !playback.recording_mode,
       countdown_seconds: playback.countdown_seconds || 3,
     });
-    setPlayback(next);
+    applyPlaybackState(next, { force: true });
   };
 
   const handleChangeAvOffset = async (offsetMs: number) => {

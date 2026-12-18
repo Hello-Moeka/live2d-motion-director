@@ -437,6 +437,7 @@ export interface PreviewCurves {
 
 export interface PlaybackState {
   state: 'stopped' | 'countdown' | 'playing' | 'paused';
+  state_seq?: number;
   project_id: string | null;
   current_time: number;
   duration: number;
