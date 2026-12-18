@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowRightToLine,
   BoxSelect,
   Eye,
   Heart,
@@ -176,6 +177,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   onUpdateLoop,
 }) => {
   const [pxPerSec, setPxPerSec] = useState(110);
+  const [autoFollow, setAutoFollow] = useState(true);
   const [enabledChannels, setEnabledChannels] = useState<string[]>(() =>
     CURVE_CHANNEL_META.filter((c) => c.defaultEnabled).map((c) => c.key),
   );
@@ -1120,6 +1122,20 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
   const playheadX = timeToX(playback.current_time);
 
+  // 播放期间游标到达视口最右端自动翻页滚动（或在循环回跳至左侧时自动追回），拖拽时不抢滚
+  useEffect(() => {
+    if (!autoFollow || playback.state !== 'playing') return;
+    if (dragRef.current !== null) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const curX = playback.current_time * pxPerSec;
+    const viewLeft = container.scrollLeft;
+    const viewRight = viewLeft + container.clientWidth;
+    if (curX >= viewRight - 36 || curX < viewLeft) {
+      container.scrollLeft = Math.max(0, curX - 48);
+    }
+  }, [autoFollow, playback.current_time, playback.state, pxPerSec]);
+
   return (
     <main className="flex flex-1 flex-col min-w-0 bg-[#090c12] overflow-hidden">
       {/* 时间轴顶部工具条 */}
@@ -1213,7 +1229,21 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAutoFollow((prev) => !prev)}
+            className={`flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+              autoFollow
+                ? 'border-sky-400/55 bg-sky-500/18 text-sky-200'
+                : 'border-studio-border bg-studio-elevated text-slate-400 hover:text-slate-200'
+            }`}
+            title="播放指针到达时间轴最右端时自动翻页滚动跟随（可随时开关）"
+          >
+            <ArrowRightToLine className="h-3 w-3 shrink-0" />
+            <span>自动跟随</span>
+          </button>
+
           <div className="hidden xl:flex items-center gap-1">
             <button
               type="button"

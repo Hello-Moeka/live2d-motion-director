@@ -53,11 +53,16 @@ def test_package_version_and_settings_defaults(tmp_settings: AppSettings) -> Non
     assert tmp_settings.vts_ws_url == "ws://127.0.0.1:8001"
     assert tmp_settings.fps == 60
     assert tmp_settings.llm_timeout_sec == pytest.approx(120.0)
+    assert tmp_settings.performance_profile == "auto"
+    assert tmp_settings.whisper_model_size == "auto"
     assert tmp_settings.vts_default_mode is VTSDriverMode.STANDARD
     assert tmp_settings.projects_dir.exists()
     assert tmp_settings.cache_dir.exists()
     assert tmp_settings.resolved_token_path.parent.exists()
 
+    assert AppSettings(performance_profile="cpu_lite", whisper_model_size="small").performance_profile == "cpu_lite"
+    with pytest.raises(ValidationError):
+        AppSettings(performance_profile="invalid_tier")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         AppSettings(llm_timeout_sec=601.0)
 

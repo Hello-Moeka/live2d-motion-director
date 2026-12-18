@@ -13,6 +13,7 @@ import type {
   CalibrationPresetListResponse,
   CalibrationStateResponse,
   ConfigBundle,
+  HardwareProfile,
   JobProgress,
   ModelCalibration,
   ParameterBindingCheckItem,
@@ -147,6 +148,7 @@ export const App: React.FC = () => {
 
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [systemCapabilities, setSystemCapabilities] = useState<SystemCapabilities | null>(null);
+  const [hardwareProfile, setHardwareProfile] = useState<HardwareProfile | null>(null);
   const [presets, setPresets] = useState<StylePresetInfo[]>([]);
   const [vtsStatus, setVtsStatus] = useState<VTSConnectionStatus>(DEFAULT_VTS_STATUS);
   const [vtsCapabilities, setVtsCapabilities] = useState<VTSModelCapabilities | null>(null);
@@ -500,6 +502,7 @@ export const App: React.FC = () => {
             api.listProjects(),
           ]);
         setSystemCapabilities(health.capabilities);
+        setHardwareProfile(health.hardware ?? null);
         setConfig(cfg);
         setPresets(presetList);
         lastVtsConnectedKeyRef.current = vtsSt.connected
@@ -1518,6 +1521,7 @@ export const App: React.FC = () => {
           directing={directing}
           llmReady={Boolean(config?.llm_enabled && config?.llm_api_key_configured)}
           systemCapabilities={systemCapabilities}
+          hardwareProfile={hardwareProfile}
         />
 
         <TimelineEditor

@@ -341,6 +341,27 @@ export interface SystemCapabilities {
   sounddevice_available: boolean;
 }
 
+export type HardwareTier = 'gpu_high' | 'gpu_mid' | 'cpu_strong' | 'cpu_lite';
+
+export interface HardwareProfile {
+  tier: HardwareTier;
+  tier_label: string;
+  has_cuda: boolean;
+  gpu_name: string;
+  gpu_vram_gb: number;
+  cpu_cores: number;
+  ram_gb: number;
+  asr_available?: boolean;
+  demucs_available?: boolean;
+  sounddevice_available?: boolean;
+  recommended_whisper_model: string;
+  recommended_whisper_device: string;
+  recommended_whisper_compute_type?: string;
+  recommended_separator_backend: string;
+  separator_device?: string;
+  fallback_chain_summary: string;
+}
+
 export interface HealthStatus {
   status: string;
   version: string;
@@ -349,6 +370,7 @@ export interface HealthStatus {
   driver_mode: VTSDriverMode;
   engines: Record<string, boolean>;
   capabilities: SystemCapabilities;
+  hardware?: HardwareProfile | null;
 }
 
 export interface PublicConfig {

@@ -60,6 +60,26 @@ def test_health_presets_and_config_never_leaks_api_key(tmp_path: Path) -> None:
         for cap_key in ("asr_available", "cuda_available", "demucs_available", "sounddevice_available"):
             assert cap_key in health["capabilities"]
             assert isinstance(health["capabilities"][cap_key], bool)
+        hw = health["hardware"]
+        assert hw is not None
+        assert app.state.runtime._hardware_profile_raw is not None
+        assert hw["tier"] in ("gpu_high", "gpu_mid", "cpu_strong", "cpu_lite")
+        assert hw["cpu_cores"] >= 1
+        assert hw["ram_gb"] > 0
+        assert isinstance(hw["fallback_chain_summary"], str) and len(hw["fallback_chain_summary"]) > 0
+        for hw_key in (
+            "tier_label",
+            "has_cuda",
+            "gpu_name",
+            "gpu_vram_gb",
+            "cpu_cores",
+            "ram_gb",
+            "recommended_whisper_model",
+            "recommended_whisper_device",
+            "recommended_separator_backend",
+            "fallback_chain_summary",
+        ):
+            assert hw_key in hw
 
         presets_resp = client.get("/api/presets")
         assert presets_resp.status_code == 200
@@ -1310,3 +1330,56 @@ async def test_startup_auto_connect_vts_when_token_exists_and_silent_when_offlin
     assert connected_off is False
     assert rt_offline.get_vts_status().connected is False
     assert rt_offline.get_vts_status().last_error is None
+
+
+def test_health_hardware_profile_pure_cpu_none_gpu_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归验证纯 CPU 机器返回 gpu_name=None, gpu_vram_gb=None 时 /api/health 正确透传真实档位与内存。"""
+    import live2d_director.audio.hardware as hw_mod
+
+    cpu_strong_profile = hw_mod.build_hardware_profile(
+        has_cuda=False,
+        gpu_name=None,
+        gpu_vram_gb=None,
+        cpu_cores=8,
+        ram_gb=16.0,
+        asr_available=True,
+        demucs_available=True,
+        sounddevice_available=False,
+    )
+    monkeypatch.setattr(hw_mod, "detect_hardware_profile", lambda **_: cpu_strong_profile)
+
+    app_strong = _make_test_app(tmp_path / "strong")
+    with TestClient(app_strong) as client:
+        hw = client.get("/api/health").json()["hardware"]
+        assert hw["tier"] == "cpu_strong"
+        assert hw["has_cuda"] is False
+        assert hw["gpu_name"] == ""
+        assert hw["gpu_vram_gb"] == pytest.approx(0.0)
+        assert hw["cpu_cores"] == 8
+        assert hw["ram_gb"] == pytest.approx(16.0)
+        assert hw["recommended_whisper_device"] == "cpu"
+
+    cpu_lite_profile = hw_mod.build_hardware_profile(
+        has_cuda=False,
+        gpu_name=None,
+        gpu_vram_gb=None,
+        cpu_cores=4,
+        ram_gb=8.0,
+        asr_available=False,
+        demucs_available=False,
+        sounddevice_available=False,
+    )
+    monkeypatch.setattr(hw_mod, "detect_hardware_profile", lambda **_: cpu_lite_profile)
+
+    app_lite = _make_test_app(tmp_path / "lite")
+    with TestClient(app_lite) as client:
+        hw = client.get("/api/health").json()["hardware"]
+        assert hw["tier"] == "cpu_lite"
+        assert hw["has_cuda"] is False
+        assert hw["gpu_name"] == ""
+        assert hw["gpu_vram_gb"] == pytest.approx(0.0)
+        assert hw["cpu_cores"] == 4
+        assert hw["ram_gb"] == pytest.approx(8.0)
+        assert hw["recommended_separator_backend"] == "spectral_center"

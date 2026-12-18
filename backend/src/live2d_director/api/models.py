@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from live2d_director.schemas import (
     AudioMode,
@@ -14,6 +14,37 @@ from live2d_director.schemas import (
     StyleControls,
     VTSDriverMode,
 )
+
+
+class HardwareProfileResponse(BaseModel):
+    """启动时探测到的本机硬件性能档位与多级兜底策略。"""
+
+    tier: str = "cpu_lite"
+    tier_label: str = "纯 CPU 轻量兜底"
+    has_cuda: bool = False
+    gpu_name: str = ""
+    gpu_vram_gb: float = 0.0
+    cpu_cores: int = 1
+    ram_gb: float = 0.0
+    asr_available: bool = False
+    demucs_available: bool = False
+    sounddevice_available: bool = False
+    recommended_whisper_model: str = "tiny"
+    recommended_whisper_device: str = "cpu"
+    recommended_whisper_compute_type: str = "int8"
+    recommended_separator_backend: str = "spectral_center"
+    separator_device: str = "cpu"
+    fallback_chain_summary: str = ""
+
+    @field_validator("gpu_name", mode="before")
+    @classmethod
+    def _coerce_gpu_name(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
+    @field_validator("gpu_vram_gb", mode="before")
+    @classmethod
+    def _coerce_gpu_vram_gb(cls, v: Any) -> float:
+        return 0.0 if v is None else float(v)
 
 
 class HealthResponse(BaseModel):
@@ -26,6 +57,7 @@ class HealthResponse(BaseModel):
     driver_mode: VTSDriverMode = VTSDriverMode.STANDARD
     engines: dict[str, bool] = Field(default_factory=dict)
     capabilities: dict[str, bool] = Field(default_factory=dict)
+    hardware: HardwareProfileResponse | None = None
 
 
 class PublicConfigResponse(BaseModel):

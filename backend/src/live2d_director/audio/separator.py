@@ -13,6 +13,11 @@ import soundfile as sf
 from scipy import signal
 
 from live2d_director.audio.aligner import register_windows_cuda_dll_dirs
+from live2d_director.audio.hardware import (
+    HardwareProfile,
+    HardwareTier,
+    detect_hardware_profile,
+)
 from live2d_director.audio.loader import (
     ANALYSIS_SAMPLE_RATE,
     ASR_SAMPLE_RATE,
@@ -39,6 +44,7 @@ class SeparationResult:
     separated: bool
     cached: bool
     warning: str | None = None
+    device: str | None = None
 
 
 def detect_has_accompaniment(samples: np.ndarray, sample_rate: int) -> bool:
@@ -216,7 +222,7 @@ def _mono_vocal_mask(z_mid: np.ndarray, vocal_band: np.ndarray) -> np.ndarray:
 
 
 class VocalSeparator:
-    """Separates vocals and accompaniment with SHA256 caching and graceful fallback."""
+    """Separates vocals and accompaniment with hardware-tiered multi-level fallback & caching."""
 
     def __init__(
         self,
@@ -224,10 +230,15 @@ class VocalSeparator:
         preferred_backend: SeparatorBackend = "auto",
         demucs_model: str = "htdemucs",
         ffmpeg_bin: str = "ffmpeg",
+        hardware_profile: HardwareProfile | None = None,
+        device_override: str | None = None,
     ) -> None:
         self.preferred_backend = preferred_backend
         self.demucs_model = demucs_model
         self.ffmpeg_bin = ffmpeg_bin
+        self.hardware_profile = hardware_profile
+        self.device_override = device_override
+        self.last_device: str | None = None
 
     def separate(
         self,
@@ -261,10 +272,15 @@ class VocalSeparator:
                 backend="passthrough",
                 separated=False,
                 cached=False,
+                device=None,
             )
 
         chosen = backend or self.preferred_backend
-        resolved_backend, warning = self._resolve_backend(chosen)
+        profile = self.hardware_profile
+        if profile is None and chosen == "auto":
+            profile = detect_hardware_profile()
+        resolved_backend, warning = self._resolve_backend(chosen, profile)
+        preferred_device = self._resolve_demucs_device(profile)
 
         sep_dir = loaded.cache_dir / "separated" / resolved_backend
         sep_dir.mkdir(parents=True, exist_ok=True)
@@ -289,13 +305,20 @@ class VocalSeparator:
                 separated=True,
                 cached=True,
                 warning=warning,
+                device=preferred_device if resolved_backend == "demucs" else "cpu",
             )
 
         if resolved_backend == "demucs":
             try:
-                self._run_demucs(
-                    loaded.wav_stereo_44k_path, sep_dir, vocals_44k, vocals_16k, accomp_44k
+                used_device, runtime_warning = self._run_demucs(
+                    loaded.wav_stereo_44k_path,
+                    sep_dir,
+                    vocals_44k,
+                    vocals_16k,
+                    accomp_44k,
+                    preferred_device=preferred_device,
                 )
+                self.last_device = used_device
                 return SeparationResult(
                     vocals_44k_path=vocals_44k,
                     vocals_16k_path=vocals_16k,
@@ -303,6 +326,8 @@ class VocalSeparator:
                     backend="demucs",
                     separated=True,
                     cached=False,
+                    warning=runtime_warning or warning,
+                    device=used_device,
                 )
             except Exception as exc:
                 warning = (
@@ -321,6 +346,7 @@ class VocalSeparator:
                 self._run_audio_separator(
                     loaded.wav_stereo_44k_path, sep_dir, vocals_44k, vocals_16k, accomp_44k
                 )
+                self.last_device = "cuda" if _is_cuda_available() else "cpu"
                 return SeparationResult(
                     vocals_44k_path=vocals_44k,
                     vocals_16k_path=vocals_16k,
@@ -328,6 +354,7 @@ class VocalSeparator:
                     backend="audio_separator",
                     separated=True,
                     cached=False,
+                    device=self.last_device,
                 )
             except Exception as exc:
                 warning = (
@@ -341,8 +368,9 @@ class VocalSeparator:
                 vocals_16k = sep_dir / "vocals_16k.wav"
                 accomp_44k = sep_dir / "accompaniment_44k.wav"
 
-        # Spectral center fallback
+        # Spectral center fallback (pure NumPy/SciPy CPU)
         self._run_spectral_center(loaded.wav_stereo_44k_path, vocals_44k, vocals_16k, accomp_44k)
+        self.last_device = "cpu"
         return SeparationResult(
             vocals_44k_path=vocals_44k,
             vocals_16k_path=vocals_16k,
@@ -351,9 +379,21 @@ class VocalSeparator:
             separated=True,
             cached=False,
             warning=warning,
+            device="cpu",
         )
 
-    def _resolve_backend(self, requested: SeparatorBackend) -> tuple[str, str | None]:
+    def _resolve_demucs_device(self, profile: HardwareProfile | None) -> str:
+        if self.device_override:
+            return self.device_override
+        if profile is not None:
+            return profile.separator_device
+        return "cuda" if _is_cuda_available() else "cpu"
+
+    def _resolve_backend(
+        self,
+        requested: SeparatorBackend,
+        profile: HardwareProfile | None = None,
+    ) -> tuple[str, str | None]:
         if requested == "spectral_center":
             return "spectral_center", None
 
@@ -377,7 +417,17 @@ class VocalSeparator:
             logger.warning(msg)
             return "spectral_center", msg
 
-        # auto selection: prefer CUDA-accelerated demucs, then audio-separator, else spectral_center
+        # auto selection respects detected HardwareProfile tier
+        if profile is not None and (
+            profile.tier == HardwareTier.CPU_LITE
+            or profile.recommended_separator_backend == "spectral_center"
+        ):
+            if profile.tier == HardwareTier.CPU_LITE:
+                logger.info(
+                    "Hardware tier 'cpu_lite': using lightweight spectral_center vocal filter."
+                )
+                return "spectral_center", None
+
         if _has_module("demucs"):
             return "demucs", None
         if _has_module("audio_separator"):
@@ -385,7 +435,7 @@ class VocalSeparator:
 
         msg = (
             "Neither 'demucs' nor 'audio-separator' is installed. "
-            "Install optional ML dependencies for GPU-accelerated separation; "
+            "Install optional ML dependencies for neural separation; "
             "using lightweight spectral_center vocal filter fallback."
         )
         logger.warning(msg)
@@ -398,8 +448,10 @@ class VocalSeparator:
         vocals_44k: Path,
         vocals_16k: Path,
         accomp_44k: Path,
-    ) -> None:
-        """Run Demucs in-process via PyTorch CUDA with soundfile I/O.
+        *,
+        preferred_device: str = "cuda",
+    ) -> tuple[str, str | None]:
+        """Run Demucs in-process via PyTorch with soundfile I/O and CUDA -> CPU fallback.
 
         Avoids `torchaudio.load`/`torchaudio.save` (torchcodec issues on torchaudio 2.x)
         and Windows non-ASCII CLI path failures.
@@ -411,7 +463,10 @@ class VocalSeparator:
         from demucs.apply import apply_model  # type: ignore[import-not-found]
         from demucs.pretrained import get_model  # type: ignore[import-not-found]
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if preferred_device == "cpu":
+            device = "cpu"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
 
         model = _DEMUCS_MODEL_CACHE.get(self.demucs_model)
         if model is None:
@@ -424,15 +479,19 @@ class VocalSeparator:
         model_channels = int(getattr(model, "audio_channels", 2))
         model_sources = list(getattr(model, "sources", ["drums", "bass", "other", "vocals"]))
         if "vocals" not in model_sources:
-            raise RuntimeError(f"Demucs model '{self.demucs_model}' has no 'vocals' stem: {model_sources}")
+            raise RuntimeError(
+                f"Demucs model '{self.demucs_model}' has no 'vocals' stem: {model_sources}"
+            )
         vocal_idx = model_sources.index("vocals")
 
         # Read audio via soundfile (UTF-8 / Chinese Windows paths safe)
         audio_np, src_sr = sf.read(str(stereo_wav), dtype="float32", always_2d=True)
         if audio_np.shape[0] == 0:
             empty = np.zeros(0, dtype=np.float32)
-            _write_stems_soundfile(empty, empty, ANALYSIS_SAMPLE_RATE, vocals_44k, vocals_16k, accomp_44k)
-            return
+            _write_stems_soundfile(
+                empty, empty, ANALYSIS_SAMPLE_RATE, vocals_44k, vocals_16k, accomp_44k
+            )
+            return device, None
 
         # Match model expected channel count (typically 2)
         if audio_np.shape[1] == 1 and model_channels == 2:
@@ -468,18 +527,31 @@ class VocalSeparator:
                     progress=False,
                 )[0]
 
+        used_device = device
+        runtime_warning: str | None = None
         try:
             sources = _infer(device)
         except Exception as exc:
             if device == "cuda":
-                logger.warning("Demucs CUDA inference failed (%s); retrying on CPU.", exc)
+                runtime_warning = (
+                    f"Demucs CUDA inference failed ({exc}); fell back to CPU Demucs."
+                )
+                logger.warning(runtime_warning)
+                if hasattr(torch.cuda, "empty_cache"):
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                used_device = "cpu"
                 sources = _infer("cpu")
             else:
                 raise
 
         sources = sources * ref_std + ref_mean  # type: ignore[operator]
         vocals_tensor = sources[vocal_idx]  # type: ignore[index]
-        accomp_tensors = [sources[i] for i in range(len(model_sources)) if i != vocal_idx]  # type: ignore[index]
+        accomp_tensors = [
+            sources[i] for i in range(len(model_sources)) if i != vocal_idx  # type: ignore[index]
+        ]
         accomp_tensor = (
             torch.stack(accomp_tensors, dim=0).sum(dim=0)
             if accomp_tensors
@@ -497,6 +569,7 @@ class VocalSeparator:
             vocals_16k,
             accomp_44k,
         )
+        return used_device, runtime_warning
 
     def _run_audio_separator(
         self,

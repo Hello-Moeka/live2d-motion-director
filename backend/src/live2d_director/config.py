@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -78,8 +79,15 @@ class AppSettings(BaseSettings):
     )
     llm_temperature: float = Field(default=0.4, ge=0.0, le=2.0, description="LLM 采样温度")
 
-    # 音频分析与语音对齐配置
-    whisper_model_size: str = Field(default="medium", description="faster-whisper 模型尺寸")
+    # 音频分析、硬件性能档位与语音对齐配置
+    performance_profile: Literal["auto", "gpu_high", "gpu_mid", "cpu_strong", "cpu_lite"] = Field(
+        default="auto",
+        description="硬件性能档位策略（auto 为启动自动探测并启用多级兜底）",
+    )
+    whisper_model_size: str = Field(
+        default="auto",
+        description="faster-whisper 模型尺寸（auto 按硬件档位自动选择，或显式指定 tiny/small/medium/large-v3）",
+    )
     whisper_device: str = Field(default="auto", description="ASR 推理设备 (auto/cuda/cpu)")
     whisper_compute_type: str = Field(default="float16", description="ASR 推理精度")
 

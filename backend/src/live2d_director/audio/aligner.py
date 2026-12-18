@@ -11,7 +11,10 @@ import site
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from live2d_director.audio.hardware import HardwareProfile
 
 import numpy as np
 from pypinyin import Style, lazy_pinyin
@@ -761,44 +764,77 @@ def _load_audio_for_whisper(audio_16k_path: str | Path) -> np.ndarray | str:
 
 
 class FasterWhisperASR:
-    """Lazy-loading faster-whisper adapter prioritizing CUDA float16 on RTX 3090."""
+    """Lazy-loading faster-whisper adapter with multi-tier CUDA -> CPU int8 fallback."""
 
     name = "faster-whisper"
 
     def __init__(
         self,
         *,
-        model_size: str = "medium",
+        model_size: str = "auto",
         device: str = "auto",
         compute_type: str = "float16",
+        hardware_profile: HardwareProfile | None = None,
     ) -> None:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
+        self.hardware_profile = hardware_profile
+        self.resolved_model_size: str | None = None
         self.active_device: str | None = None
         self.active_compute_type: str | None = None
         self._model: object | None = None
+
+    def _resolve_runtime_params(self) -> tuple[str, str, str]:
+        profile = self.hardware_profile
+        if profile is None and (self.model_size == "auto" or self.compute_type == "auto"):
+            from live2d_director.audio.hardware import detect_hardware_profile
+
+            profile = detect_hardware_profile()
+
+        if self.model_size == "auto":
+            model_name = profile.recommended_whisper_model if profile is not None else "small"
+        else:
+            model_name = self.model_size
+
+        if self.device == "auto" and profile is not None:
+            dev = profile.recommended_whisper_device
+            ctype = (
+                profile.recommended_whisper_compute_type
+                if self.compute_type in ("auto", "float16", "int8_float16")
+                else self.compute_type
+            )
+        else:
+            dev, ctype = _select_whisper_device(self.device, self.compute_type)
+
+        if dev == "cpu" and ctype in ("auto", "float16", "int8_float16"):
+            ctype = "int8"
+        elif ctype == "auto":
+            ctype = "float16" if dev == "cuda" else "int8"
+
+        return model_name, dev, ctype
 
     def _get_model(self) -> object:
         if self._model is not None:
             return self._model
         if not _has_faster_whisper():
             raise RuntimeError(
-                "faster-whisper is not installed. Install optional extra 'ml' to enable CUDA ASR."
+                "faster-whisper is not installed. Install optional extra 'ml' to enable ASR."
             )
 
         register_windows_cuda_dll_dirs()
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-        dev, ctype = _select_whisper_device(self.device, self.compute_type)
+        model_name, dev, ctype = self._resolve_runtime_params()
+        self.resolved_model_size = model_name
         logger.info(
             "Loading faster-whisper model=%s device=%s compute_type=%s",
-            self.model_size,
+            model_name,
             dev,
             ctype,
         )
         try:
-            self._model = WhisperModel(self.model_size, device=dev, compute_type=ctype)
+            self._model = WhisperModel(model_name, device=dev, compute_type=ctype)
             self.active_device = dev
             self.active_compute_type = ctype
         except Exception as exc:
@@ -808,7 +844,7 @@ class FasterWhisperASR:
                     ctype,
                     exc,
                 )
-                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+                self._model = WhisperModel(model_name, device="cpu", compute_type="int8")
                 self.active_device = "cpu"
                 self.active_compute_type = "int8"
             else:
@@ -822,6 +858,7 @@ class FasterWhisperASR:
         language: str | None = None,
     ) -> list[ASRWord]:
         model = self._get_model()
+        model_name = self.resolved_model_size or self.model_size
         audio_input = _load_audio_for_whisper(audio_16k_path)
         try:
             segments, _info = model.transcribe(  # type: ignore[attr-defined]
@@ -839,7 +876,7 @@ class FasterWhisperASR:
                 )
                 from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+                self._model = WhisperModel(model_name, device="cpu", compute_type="int8")
                 self.active_device = "cpu"
                 self.active_compute_type = "int8"
                 segments, _info = self._model.transcribe(  # type: ignore[attr-defined]
@@ -1239,15 +1276,17 @@ class ScriptAligner:
         *,
         asr_provider: ASRProvider | None = None,
         use_asr: bool = True,
-        whisper_model_size: str = "medium",
+        whisper_model_size: str = "auto",
         whisper_device: str = "auto",
         whisper_compute_type: str = "float16",
+        hardware_profile: HardwareProfile | None = None,
     ) -> None:
         self.asr_provider = asr_provider
         self.use_asr = use_asr
         self.whisper_model_size = whisper_model_size
         self.whisper_device = whisper_device
         self.whisper_compute_type = whisper_compute_type
+        self.hardware_profile = hardware_profile
         self.fallback = EnergyFallbackAligner()
 
     def align(
@@ -1332,6 +1371,7 @@ class ScriptAligner:
                 model_size=self.whisper_model_size,
                 device=self.whisper_device,
                 compute_type=self.whisper_compute_type,
+                hardware_profile=self.hardware_profile,
             )
         logger.info("faster-whisper not installed; using EnergyFallbackAligner.")
         return None

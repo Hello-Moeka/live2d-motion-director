@@ -12,6 +12,7 @@ from live2d_director.audio.features import (
     analyze_music_structure,
     extract_vocal_features,
 )
+from live2d_director.audio.hardware import HardwareProfile, detect_hardware_profile
 from live2d_director.audio.loader import DEFAULT_PEAK_BUCKETS, AudioLoader, load_wav_mono
 from live2d_director.audio.separator import SeparatorBackend, VocalSeparator
 from live2d_director.config import AppSettings, get_settings
@@ -41,10 +42,35 @@ class AudioPipeline:
         asr_provider: ASRProvider | None = None,
         use_asr: bool = True,
         ffmpeg_bin: str = "ffmpeg",
+        hardware_profile: HardwareProfile | None = None,
     ) -> None:
         cfg = settings or get_settings()
         resolved_cache = Path(cache_dir) if cache_dir is not None else cfg.cache_dir
         resolved_cache.mkdir(parents=True, exist_ok=True)
+
+        override_tier = getattr(cfg, "performance_profile", "auto")
+        self.hardware_profile = hardware_profile or detect_hardware_profile(
+            override_tier=override_tier
+        )
+
+        whisper_model = (
+            self.hardware_profile.recommended_whisper_model
+            if cfg.whisper_model_size == "auto"
+            else cfg.whisper_model_size
+        )
+        if cfg.whisper_device == "auto":
+            whisper_device = self.hardware_profile.recommended_whisper_device
+            whisper_compute = self.hardware_profile.recommended_whisper_compute_type
+        else:
+            whisper_device = cfg.whisper_device
+            whisper_compute = (
+                "int8"
+                if (
+                    whisper_device == "cpu"
+                    and cfg.whisper_compute_type in ("auto", "float16", "int8_float16")
+                )
+                else cfg.whisper_compute_type
+            )
 
         self.fps = fps
         self.loader = AudioLoader(
@@ -55,13 +81,15 @@ class AudioPipeline:
         self.separator = VocalSeparator(
             preferred_backend=separator_backend,
             ffmpeg_bin=ffmpeg_bin,
+            hardware_profile=self.hardware_profile,
         )
         self.aligner = ScriptAligner(
             asr_provider=asr_provider,
             use_asr=use_asr,
-            whisper_model_size=cfg.whisper_model_size,
-            whisper_device=cfg.whisper_device,
-            whisper_compute_type=cfg.whisper_compute_type,
+            whisper_model_size=whisper_model,
+            whisper_device=whisper_device,
+            whisper_compute_type=whisper_compute,
+            hardware_profile=self.hardware_profile,
         )
 
     def analyze(

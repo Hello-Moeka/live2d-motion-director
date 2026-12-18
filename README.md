@@ -51,6 +51,15 @@
 - **全格式解码与缓存**：支持导入 `WAV / MP3 / FLAC / M4A` 音频，通过 FFmpeg 标准化为 `44.1kHz` 与 `16kHz` 并按 SHA256 缓存，同时生成 2000 桶 `WaveformPeaks` 供前端高帧率渲染。
 - **进程内 CUDA 人声分离**：纯人声干声一键直通零耗时；带伴奏混音优先通过进程内 PyTorch CUDA `demucs` 分离（全链路走 `soundfile` 原子读写，彻底兼容 Windows 中文路径与现代 `torchaudio`），未安装重型模型依赖时自动降级为 `spectral_center` 人声增强滤波；`audio-separator` 独立提供于 `[ml-extra]` 扩展组。
 - **60fps 声学与音乐结构特征**：严格对齐 60fps 输出 10 通道 `AcousticFrames`（非对称 25ms/90ms RMS 包络、VAD、吸气换气检测、`librosa.yin` 周期性门控 F0、4.5–7.5Hz 颤音、共振峰元音特征）、唱歌模式 `BeatGrid` / `MusicSection` 以及中英日跨语种 8 类音素（含双唇音前置闭口段）。
+- **4 级硬件自动探测与纯 CPU 多级兜底 (`audio/hardware.py`)**：后端启动自动探测 GPU 显存、CPU 核心数与物理内存并输出硬件档位（无需独显也可开箱运行），运行时遇 CUDA OOM 或缺重型依赖逐级平滑降级不崩溃：
+
+| 硬件档位 | 触发条件 | ASR 听写 / 对齐策略 | 人声分离策略 |
+| --- | --- | --- | --- |
+| `gpu_high`（高性能 GPU） | CUDA 且 VRAM ≥ 8 GB | `faster-whisper` `medium` (`cuda/float16`) → `cpu/int8` → 能量岛 | CUDA `htdemucs` → CPU `htdemucs` → `spectral_center` |
+| `gpu_mid`（中端 GPU） | CUDA 且 VRAM 4–8 GB | `faster-whisper` `small` (`cuda/int8_float16`) → `cpu/int8` → 能量岛 | CUDA `htdemucs` → CPU `htdemucs` → `spectral_center` |
+| `cpu_strong`（纯 CPU 强算力） | 无满足条件 CUDA，CPU ≥ 8 核且 RAM ≥ 12 GB | `faster-whisper` `small` (`cpu/int8`) → `EnergyFallbackAligner` | CPU `htdemucs` → `spectral_center` |
+| `cpu_lite`（纯 CPU 轻量兜底） | 低配 CPU 或未安装 `[ml]` 扩展 | `faster-whisper` `tiny` (`cpu/int8`) 或纯声学 `EnergyFallbackAligner` | 纯 NumPy/SciPy `spectral_center`（零大模型秒级增强） |
+
 - **Windows CUDA DLL 自动注册**：`audio/aligner.py` 与 `start.ps1` 自动扫描并注册 `.venv` 内 `nvidia/*/bin`（cuBLAS / cuDNN / NVRTC）与 `torch/lib`，开箱免手动配置系统 CUDA `PATH`。
 
 ### 4. 本地 + LLM 混合导演编排与换装保护
@@ -60,7 +69,7 @@
 
 ### 5. 双模式 VTS 驱动、实时模型校准与本地 Web 可视化工作台
 - **双模式自适应驱动与防 651 播放容错**：支持零配置「标准兼容模式 (`standard`)」与自动注册 12 个 `Sim*` 自定义参数的「独立九轴 / VBridger 增强模式 (`enhanced`)」；本地已有 `vts_token.json` 时后端启动自动轻量重连 VTS，连接后立即加载按 `model_id` 持久化的 `ModelCalibration`（`data/vts_calibration.json`）并推送首帧预览，实时热更新任意参数 `Min/Max` 范围覆写、视觉中心 XY + 头部联动微偏及换装保护锁；未覆写时对 VTS `EyeOpenLeft/Right` 保持生理上限防瞪眼；表情触发自动解析展示名/后缀并预拦截缺失文件，全链路捕获 VTS 651/652 异常绝不中断 60fps 播放，内置 0.15s 保活心跳与 0.45s 平滑归位。
-- **暗色后期多轨工作台与可靠自动保存**：React + Vite + TypeScript 本地 Web UI，提供 6 轨 Canvas/SVG 时间轴（顶部标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移；情绪/动作/表情轨采用 **自动多泳道装箱排版**；支持 **选框工具 (`M`) / `Shift` 拖拽跨轨框选多选**、**成组同步平移**、**4 类上下文右键菜单** 及跨 Tab 顶部多选批量编辑条）、全局快捷键（`Space` 播放/暂停、`Delete`/`Backspace` 批量删除、`Esc` 清空选区、`M` 切换选框）、顶栏实时保存状态徽标（前后端串行队列 + 纯表情/热键改动零重算快路径 + 重启自动恢复上次工程与播控模式）、实时音量调节/一键静音与 **整体配置包一键导出/导入**（脱敏应用配置 + 全部模型校准 + 按模型名适配预设 + 自定义全局预设，永不导出明文 API Key）、右侧双 Tab（**8 套内置预设 + 自定义全局预设** 与 **「模型适配 / 视觉中心」按 Live2D 模型名专属适配预设 / 2D 十字准星 / 参数边界预览 / 换装保护锁**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
+- **暗色后期多轨工作台与可靠自动保存**：React + Vite + TypeScript 本地 Web UI，提供单行齐整响应式顶栏（全控件防折行防重叠、1280px–1920px 零挤压）、6 轨 Canvas/SVG 时间轴（顶部标尺栏支持光标锚点滚轮缩放与 `Shift + 滚轮` 横向平移；播放指针触达视口最右端自动翻页滚动跟随且拖拽时不抢滚；情绪/动作/表情轨采用 **自动多泳道装箱排版**；支持 **选框工具 (`M`) / `Shift` 拖拽跨轨框选多选**、**成组同步平移**、**4 类上下文右键菜单** 及跨 Tab 顶部多选批量编辑条）、左栏实时硬件档位与兜底链徽标、全局快捷键（`Space` 播放/暂停、`Delete`/`Backspace` 批量删除、`Esc` 清空选区、`M` 切换选框）、顶栏实时保存状态徽标（前后端串行队列 + 纯表情/热键改动零重算快路径 + 重启自动恢复上次工程与播控模式）、实时音量调节/一键静音与 **整体配置包一键导出/导入**（脱敏应用配置 + 全部模型校准 + 按模型名适配预设 + 自定义全局预设，永不导出明文 API Key）、右侧双 Tab（**8 套内置预设 + 自定义全局预设** 与 **「模型适配 / 视觉中心」按 Live2D 模型名专属适配预设 / 2D 十字准星 / 参数边界预览 / 换装保护锁**）、VTS 绑定向导与 5 项动作测试脉冲、3 秒预备拍倒计时与毫秒级 `av_offset_ms` 音画延迟校准。
 
 ---
 
@@ -109,10 +118,10 @@ cd live2d-motion-director
 
 # 1) 安装后端 Python 3.11 依赖
 cd backend
-# 基础模式（轻量，离线声学驱动 + 全部测试）
-uv sync --python 3.11 --extra dev
+# 纯 CPU 轻量模式（免 CUDA / 零大模型，自动启用 cpu_lite 纯声学对齐 + spectral_center 增强与全部测试）
+uv sync --python 3.11 --extra dev --extra audio-playback
 
-# 推荐（NVIDIA CUDA GPU 完整版：自动通过 pyproject.toml 的 pytorch-cu126 索引安装 PyTorch CUDA + faster-whisper + demucs + sounddevice）
+# NVIDIA CUDA GPU 完整版（推荐：自动通过 pyproject.toml 的 pytorch-cu126 索引安装 PyTorch CUDA + faster-whisper + demucs + sounddevice）
 uv sync --python 3.11 --extra dev --extra ml --extra audio-playback
 
 # （可选）额外安装 audio-separator 扩展
@@ -180,7 +189,8 @@ npm install
 | `LIVE2D_DIRECTOR_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址（可填 DeepSeek / Ollama 等） |
 | `LIVE2D_DIRECTOR_LLM_MODEL` | `gpt-4o-mini` | 导演编排使用的 LLM 模型名 |
 | `LIVE2D_DIRECTOR_LLM_TIMEOUT_SEC` | `120.0` | LLM 请求超时时间（秒，范围 `1 ~ 600`，长歌曲或中转站建议 `120 ~ 240`） |
-| `LIVE2D_DIRECTOR_WHISPER_MODEL_SIZE` | `medium` | `faster-whisper` 模型规格 |
+| `LIVE2D_DIRECTOR_PERFORMANCE_PROFILE` | `auto` | 硬件性能档位策略（`auto` / `gpu_high` / `gpu_mid` / `cpu_strong` / `cpu_lite`） |
+| `LIVE2D_DIRECTOR_WHISPER_MODEL_SIZE` | `auto` | `faster-whisper` 模型规格（`auto` 按档位自动挑选，或显式指定模型名） |
 | `LIVE2D_DIRECTOR_WHISPER_DEVICE` | `auto` | ASR 推理设备（`auto` / `cuda` / `cpu`） |
 | `LIVE2D_DIRECTOR_API_HOST` | `127.0.0.1` | FastAPI 监听地址 |
 | `LIVE2D_DIRECTOR_API_PORT` | `8000`（`api/main.py` 默认） | FastAPI 监听端口（与 `frontend/vite.config.ts` 代理一致） |
@@ -190,7 +200,7 @@ npm install
 <details>
 <summary><strong>展开查看核心 REST / WebSocket 接口分组</strong></summary>
 
-- **系统、预设与配置包**：`GET /api/health`（返回 7 项 `engines` 与 4 项 `capabilities`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/config/export-bundle`、`POST /api/config/import-bundle`、`GET /api/presets`、`POST /api/presets/custom`、`DELETE /api/presets/custom/{preset_id}`
+- **系统、预设与配置包**：`GET /api/health`（返回 7 项 `engines`、4 项 `capabilities` 与实时硬件档位 `hardware`）、`GET / PUT /api/config`、`POST /api/config/test-llm`（连通性与延迟测速）、`GET /api/config/export-bundle`、`POST /api/config/import-bundle`、`GET /api/presets`、`POST /api/presets/custom`、`DELETE /api/presets/custom/{preset_id}`
 - **VTS 控制、模型校准与向导**：`GET /api/vts/status`、`POST /api/vts/connect`、`POST /api/vts/disconnect`、`GET /api/vts/capabilities`、`POST /api/vts/mode`、`POST /api/vts/register-parameters`、`GET /api/vts/binding-checklist`、`POST /api/vts/test-pulse`、`POST /api/vts/expression`、`POST /api/vts/hotkey`、`GET / PUT /api/vts/calibration`、`POST /api/vts/calibration/{preview,reset}`、`GET / POST /api/vts/calibration/presets`、`POST /api/vts/calibration/presets/{preset_id}/apply`、`DELETE /api/vts/calibration/presets/{preset_id}`
 - **工程与分析编排**：`GET / POST /api/projects`、`GET / PATCH / DELETE /api/projects/{id}`、`POST / GET /api/projects/{id}/audio`、`POST /api/projects/{id}/analyze`、`POST /api/projects/{id}/direct`、`PUT /api/projects/{id}/script`、`PATCH /api/projects/{id}/style`、`GET /api/projects/{id}/curves`
 - **同步播放与实时事件**：`GET /api/playback/status`、`POST /api/playback/{play,pause,resume,stop,seek,volume}`、`PATCH /api/playback/settings`、`WS /ws/events`
@@ -225,7 +235,7 @@ live2d-motion-director/
 │   │   ├── config.py                   # AppSettings 环境变量配置
 │   │   ├── schemas/                    # 全局 Pydantic v2 数据契约 (vts/audio/script/motion/project)
 │   │   ├── vts/                        # VTS 协议、鉴权客户端、双模式映射、60fps 推流与 Mock Server
-│   │   ├── audio/                      # FFmpeg 标准化、人声分离、声学特征、BPM 与强对齐管线
+│   │   ├── audio/                      # 4 级硬件探测(hardware)、FFmpeg 标准化、人声分离、声学特征、BPM 与强对齐管线
 │   │   ├── motion/                     # 仿生动力学：口型、二阶弹簧九轴、眨眼 VOR、随机性与预设
 │   │   ├── director/                   # 纯本地离线导演、OpenAI 兼容 LLM 导演与统一门面
 │   │   ├── sync/                       # 单调时钟音画同步播放引擎与音频输出封装
@@ -247,7 +257,7 @@ live2d-motion-director/
 所有后端自动化测试均内置合成音频与本地异步 `MockVTSServer`，**无需启动实体 VTube Studio 或联网下载模型**即可运行：
 
 ```powershell
-# 后端单元测试与静态代码检查（当前套件共 178 项测试）
+# 后端单元测试与静态代码检查（当前套件共 185 项测试）
 cd backend
 uv run --no-sync pytest -v
 uv run --no-sync ruff check src tests

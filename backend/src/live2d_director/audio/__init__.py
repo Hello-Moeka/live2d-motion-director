@@ -20,6 +20,14 @@ from live2d_director.audio.features import (
     compute_num_frames,
     extract_vocal_features,
 )
+from live2d_director.audio.hardware import (
+    HardwareProfile,
+    HardwareTier,
+    build_hardware_profile,
+    classify_hardware_tier,
+    clear_hardware_profile_cache,
+    detect_hardware_profile,
+)
 from live2d_director.audio.loader import (
     ANALYSIS_SAMPLE_RATE,
     ASR_SAMPLE_RATE,
@@ -51,6 +59,8 @@ __all__ = [
     "AudioPipeline",
     "EnergyFallbackAligner",
     "FasterWhisperASR",
+    "HardwareProfile",
+    "HardwareTier",
     "LoadedAudio",
     "ProgressCallback",
     "ScriptAligner",
@@ -60,8 +70,12 @@ __all__ = [
     "align_script_to_asr",
     "analyze_music_structure",
     "apply_asymmetric_envelope",
+    "build_hardware_profile",
+    "classify_hardware_tier",
+    "clear_hardware_profile_cache",
     "compute_file_sha256",
     "compute_num_frames",
+    "detect_hardware_profile",
     "detect_has_accompaniment",
     "extract_vocal_features",
     "extract_waveform_peaks",

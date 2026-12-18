@@ -18,6 +18,7 @@ import {
 import { INLINE_QUICK_TAGS } from '../constants/labels';
 import type {
   AudioMode,
+  HardwareProfile,
   JobProgress,
   ProjectState,
   SystemCapabilities,
@@ -61,6 +62,7 @@ interface LeftSidebarProps {
   directing: 'local' | 'llm' | null;
   llmReady: boolean;
   systemCapabilities: SystemCapabilities | null;
+  hardwareProfile: HardwareProfile | null;
 }
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
@@ -82,6 +84,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   directing,
   llmReady,
   systemCapabilities,
+  hardwareProfile,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -259,40 +262,86 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </label>
           </div>
 
-          {/* 本地 GPU / ML 加速状态徽标 */}
-          {systemCapabilities && (
+          {/* 本地硬件能力档位与多级兜底状态徽标 */}
+          {(hardwareProfile || systemCapabilities) && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                  systemCapabilities.asr_available && systemCapabilities.cuda_available
-                    ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
-                    : systemCapabilities.asr_available
-                      ? 'border-sky-500/40 bg-sky-500/12 text-sky-300'
-                      : 'border-studio-border bg-studio-elevated/60 text-slate-400'
-                }`}
-                title="本地 faster-whisper 自动听写与音素对齐能力"
-              >
-                <Cpu className="h-2.5 w-2.5" />
-                <span>
-                  {systemCapabilities.asr_available && systemCapabilities.cuda_available
-                    ? 'GPU ASR 就绪'
-                    : systemCapabilities.asr_available
-                      ? 'CPU ASR 就绪'
-                      : '纯声学回退'}
+              {hardwareProfile ? (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium max-w-full ${
+                    hardwareProfile.tier === 'gpu_high'
+                      ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-200'
+                      : hardwareProfile.tier === 'gpu_mid'
+                        ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-200'
+                        : hardwareProfile.tier === 'cpu_strong'
+                          ? 'border-sky-500/45 bg-sky-500/12 text-sky-200'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                  }`}
+                  title={[
+                    `硬件档位：${hardwareProfile.tier_label} (${hardwareProfile.tier})`,
+                    hardwareProfile.has_cuda && hardwareProfile.gpu_name
+                      ? `显卡：${hardwareProfile.gpu_name}${(hardwareProfile.gpu_vram_gb ?? 0) > 0 ? ` (${(hardwareProfile.gpu_vram_gb ?? 0).toFixed(1)} GB)` : ''}`
+                      : '显卡：无 CUDA（纯 CPU 模式）',
+                    `CPU / 内存：${hardwareProfile.cpu_cores} 核 / ${(hardwareProfile.ram_gb ?? 0).toFixed(1)} GB`,
+                    `推荐 ASR：${hardwareProfile.recommended_whisper_model} (${hardwareProfile.recommended_whisper_device})`,
+                    `推荐人声分离：${hardwareProfile.recommended_separator_backend}`,
+                    `多级兜底链：${hardwareProfile.fallback_chain_summary}`,
+                  ].join('\n')}
+                >
+                  <Cpu className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">
+                    {hardwareProfile.has_cuda && hardwareProfile.gpu_name
+                      ? `${hardwareProfile.gpu_name.replace(/^NVIDIA\s+GeForce\s+/i, '')} · ${hardwareProfile.tier_label}`
+                      : hardwareProfile.tier_label}
+                  </span>
                 </span>
-              </span>
+              ) : systemCapabilities ? (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                    systemCapabilities.asr_available && systemCapabilities.cuda_available
+                      ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
+                      : systemCapabilities.asr_available
+                        ? 'border-sky-500/40 bg-sky-500/12 text-sky-300'
+                        : 'border-studio-border bg-studio-elevated/60 text-slate-400'
+                  }`}
+                  title="本地 faster-whisper 自动听写与音素对齐能力"
+                >
+                  <Cpu className="h-2.5 w-2.5 shrink-0" />
+                  <span>
+                    {systemCapabilities.asr_available && systemCapabilities.cuda_available
+                      ? 'GPU ASR 就绪'
+                      : systemCapabilities.asr_available
+                        ? 'CPU ASR 就绪'
+                        : '纯声学回退'}
+                  </span>
+                </span>
+              ) : null}
 
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                  systemCapabilities.demucs_available
-                    ? 'border-fuchsia-500/40 bg-fuchsia-500/12 text-fuchsia-300'
-                    : 'border-studio-border bg-studio-elevated/60 text-slate-400'
-                }`}
-                title="本地 Demucs 人声/伴奏分离能力"
-              >
-                <Music className="h-2.5 w-2.5" />
-                <span>{systemCapabilities.demucs_available ? 'Demucs 就绪' : '频谱分离'}</span>
-              </span>
+              {systemCapabilities && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                    hardwareProfile?.recommended_separator_backend === 'demucs' ||
+                    (!hardwareProfile && systemCapabilities.demucs_available)
+                      ? 'border-fuchsia-500/40 bg-fuchsia-500/12 text-fuchsia-300'
+                      : 'border-studio-border bg-studio-elevated/60 text-slate-300'
+                  }`}
+                  title={
+                    hardwareProfile
+                      ? `人声分离策略：${hardwareProfile.recommended_separator_backend}（${hardwareProfile.fallback_chain_summary}）`
+                      : '本地 Demucs 人声/伴奏分离能力'
+                  }
+                >
+                  <Music className="h-2.5 w-2.5 shrink-0" />
+                  <span>
+                    {hardwareProfile
+                      ? hardwareProfile.recommended_separator_backend === 'demucs'
+                        ? `Demucs (${hardwareProfile.separator_device?.toUpperCase() || 'AUTO'})`
+                        : '轻量频谱分离'
+                      : systemCapabilities.demucs_available
+                        ? 'Demucs 就绪'
+                        : '频谱分离'}
+                  </span>
+                </span>
+              )}
             </div>
           )}
 

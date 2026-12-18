@@ -36,6 +36,7 @@ from live2d_director.api.models import (
     ConfigBundleImportResponse,
     ConfigUpdateRequest,
     CreateCustomPresetRequest,
+    HardwareProfileResponse,
     HealthResponse,
     LLMTestRequest,
     LLMTestResponse,
@@ -539,6 +540,8 @@ class DirectorRuntime:
 
         # 硬件与可选 ML 能力探测缓存（避免高频轮询重复加载大库）
         self._capabilities_cache: dict[str, bool] | None = None
+        self._hardware_profile_raw: Any | None = None
+        self._hardware_profile: HardwareProfileResponse = self._init_hardware_profile()
 
         # 播放引擎状态
         self._playback_seq: int = 0
@@ -672,6 +675,98 @@ class DirectorRuntime:
         }
         return dict(self._capabilities_cache)
 
+    def _init_hardware_profile(self) -> HardwareProfileResponse:
+        """启动时探测本机硬件档位与多级兜底链路并记录启动日志。"""
+        override_tier = str(getattr(self.settings, "performance_profile", "auto") or "auto")
+        detect_fn = _try_import_attr("live2d_director.audio.hardware", "detect_hardware_profile")
+        if callable(detect_fn):
+            try:
+                sig = inspect.signature(detect_fn)
+                kwargs: dict[str, Any] = {}
+                if "override_tier" in sig.parameters:
+                    kwargs["override_tier"] = override_tier
+                raw = detect_fn(**kwargs)
+                self._hardware_profile_raw = raw
+                data = (
+                    raw.to_dict()
+                    if hasattr(raw, "to_dict") and callable(raw.to_dict)
+                    else (
+                        raw.model_dump(mode="json")
+                        if hasattr(raw, "model_dump")
+                        else dict(raw)
+                    )
+                )
+                profile = HardwareProfileResponse.model_validate(data)
+                self._log_hardware_profile(profile)
+                return profile
+            except Exception as exc:
+                logger.warning("硬件档位探测异常，回退基础能力检测: %s", exc)
+
+        # 轻量回退（硬件探测模块尚未加载时）
+        caps = self.detect_capabilities()
+        import os
+
+        cpu_cores = os.cpu_count() or 4
+        if caps.get("cuda_available"):
+            tier, label = "gpu_high", "高性能 GPU"
+            w_model, w_dev, w_ct = "medium", "cuda", "float16"
+            sep_backend, sep_dev = ("demucs", "cuda") if caps.get("demucs_available") else ("spectral_center", "cpu")
+            summary = "ASR: CUDA -> CPU -> 纯声学 | 分离: Demucs CUDA -> CPU -> 频谱分离"
+        elif cpu_cores >= 8 and caps.get("asr_available"):
+            tier, label = "cpu_strong", "纯 CPU 强算力"
+            w_model, w_dev, w_ct = "small", "cpu", "int8"
+            sep_backend, sep_dev = ("demucs", "cpu") if caps.get("demucs_available") else ("spectral_center", "cpu")
+            summary = "ASR: CPU small(int8) -> 纯声学 | 分离: Demucs CPU -> 频谱分离"
+        else:
+            tier, label = "cpu_lite", "纯 CPU 轻量兜底"
+            w_model, w_dev, w_ct = "tiny", "cpu", "int8"
+            sep_backend, sep_dev = "spectral_center", "cpu"
+            summary = "ASR: CPU tiny(int8) -> 纯声学 | 分离: 轻量频谱分离"
+
+        profile = HardwareProfileResponse(
+            tier=tier,
+            tier_label=label,
+            has_cuda=bool(caps.get("cuda_available")),
+            cpu_cores=cpu_cores,
+            asr_available=bool(caps.get("asr_available")),
+            demucs_available=bool(caps.get("demucs_available")),
+            sounddevice_available=bool(caps.get("sounddevice_available")),
+            recommended_whisper_model=w_model,
+            recommended_whisper_device=w_dev,
+            recommended_whisper_compute_type=w_ct,
+            recommended_separator_backend=sep_backend,
+            separator_device=sep_dev,
+            fallback_chain_summary=summary,
+        )
+        self._log_hardware_profile(profile)
+        return profile
+
+    @staticmethod
+    def _log_hardware_profile(profile: HardwareProfileResponse) -> None:
+        gpu_desc = (
+            f"{profile.gpu_name} ({profile.gpu_vram_gb:.1f} GB)"
+            if profile.has_cuda and profile.gpu_name
+            else ("CUDA GPU" if profile.has_cuda else "无 CUDA (纯 CPU)")
+        )
+        logger.info(
+            "硬件能力探测完成 | 档位=%s(%s) | 设备=%s | CPU=%d核 RAM=%.1fGB | "
+            "推荐ASR=%s(%s/%s) | 推荐分离=%s(%s) | 兜底链=%s",
+            profile.tier,
+            profile.tier_label,
+            gpu_desc,
+            profile.cpu_cores,
+            profile.ram_gb,
+            profile.recommended_whisper_model,
+            profile.recommended_whisper_device,
+            profile.recommended_whisper_compute_type,
+            profile.recommended_separator_backend,
+            profile.separator_device,
+            profile.fallback_chain_summary,
+        )
+
+    def get_hardware_profile(self) -> HardwareProfileResponse:
+        return self._hardware_profile.model_copy(deep=True)
+
     def get_health(self) -> HealthResponse:
         return HealthResponse(
             status="ok",
@@ -681,6 +776,7 @@ class DirectorRuntime:
             driver_mode=self._vts_status.driver_mode,
             engines=self.detect_engines(),
             capabilities=self.detect_capabilities(),
+            hardware=self.get_hardware_profile(),
         )
 
     def get_public_config(self) -> PublicConfigResponse:
@@ -2104,6 +2200,8 @@ class DirectorRuntime:
             init_kwargs["cache_dir"] = self.settings.cache_dir
         if "use_asr" in sig.parameters:
             init_kwargs["use_asr"] = self._use_asr
+        if "hardware_profile" in sig.parameters and self._hardware_profile_raw is not None:
+            init_kwargs["hardware_profile"] = self._hardware_profile_raw
         pipeline = pipeline_cls(**init_kwargs)
 
         analyze_fn = pipeline.analyze
