@@ -486,7 +486,7 @@ export const ModelCalibrationPanel: React.FC<ModelCalibrationPanelProps> = ({
           <div className="text-[10px] text-studio-muted">
             {vtsConnected
               ? 'VTS 已连接 · 调节即时生效（所见即所得）'
-              : '未连接 VTS · 校准已保存，连接后自动应用'}
+              : '当前展示通用默认档案；点击顶部「连接 VTS」后将自动加载该 Live2D 模型已保存的专属校准'}
           </div>
         </div>
         <button

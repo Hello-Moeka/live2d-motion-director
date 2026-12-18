@@ -30,6 +30,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.runtime = resolved_runtime
+        resolved_runtime.schedule_auto_connect_vts()
         yield
         await resolved_runtime.shutdown()
 

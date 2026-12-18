@@ -16,9 +16,14 @@
 
 ### Changed
 - 开源协议切换为 **GNU Affero General Public License v3.0 (AGPL-3.0)**。
-- 后端自动化测试扩充至 **173 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
+- 后端自动化测试扩充至 **178 passed**，`ruff check` 与前端 `tsc --noEmit` / `vite build` 保持 0 错误。
 
 ### Fixed
+- **彻底根治重启后表情/热键与模型校准丢失，并支持启动自动重连 VTS**：
+  - 后端新增每工程串行写锁 `_get_project_lock(project_id)` 与纯 `expressions`/`hotkeys`/`summary` 改动零物理帧重算快路径，并在 `get_project_state` 与 `play()` 加载时自动以 `script.json` 为准自愈修复旧版残留的 `motion_track.json` 事件脱节。
+  - 前端升级为 `latestScriptRef` + 单调 `scriptRevRef` + 按工程合并的单在途串行 `PUT` 保存队列，离散增删改 0ms 即刻落盘，切换工程与页面关闭（`beforeunload` + `keepalive`）自动 flush，并在顶栏新增「保存中… / 已自动保存 / 保存失败」实时状态指示。
+  - 修复 `connect_vts()` 连接握手期因状态未就绪误载空 `"default"` 校准的问题，连接后自动恢复该 Live2D 模型专属校准并推送一帧预览；完整持久化并恢复 `recording_mode` / `countdown_seconds`、上次打开的工程 ID 及左侧台本/模式/分离开关实时落盘。
+  - 后端启动（lifespan）检测到本地已有 `vts_token.json` 时自动执行一次非阻塞轻量重连 VTS，重连后自动拉取模型能力与专属校准，离线时静默跳过。
 - **彻底根治偶发播放无法暂停的问题**：
   - 后端为 `PlaybackStateResponse` 引入单调递增版本号 `state_seq` 与播放代次 `_playback_epoch`，并在 60fps 推流循环中改用无阻塞发帧（`wait_response=False` + `0.15s` 超时容错），杜绝旧循环在取消间隙继续广播 `"playing"` 覆盖 `"paused"` 或因 VTS 抖动阻塞暂停。
   - 前端统一按 `state_seq` 丢弃乱序旧帧，触发暂停/停止时同步立刻暂停本地音频并启用 320ms 防回滚保护窗与防连击重入。

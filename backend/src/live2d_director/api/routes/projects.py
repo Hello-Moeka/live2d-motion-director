@@ -54,8 +54,7 @@ async def create_project(body: CreateProjectRequest, request: Request) -> Projec
 @router.get("/projects/{project_id}", response_model=ProjectState)
 async def get_project(project_id: str, request: Request) -> ProjectState:
     rt = _runtime(request)
-    active_job = rt.get_project_active_job(project_id)
-    state = rt.store.get_project_state(project_id, active_job=active_job)
+    state = rt.get_project_state(project_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"工程不存在: {project_id}")
     return state

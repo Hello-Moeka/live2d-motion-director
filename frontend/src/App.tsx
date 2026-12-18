@@ -83,6 +83,28 @@ function isTextEditableElement(el: HTMLElement | null): boolean {
 
 const VOLUME_STORAGE_KEY = 'live2d_director_volume';
 const MUTED_STORAGE_KEY = 'live2d_director_muted';
+const LAST_PROJECT_STORAGE_KEY = 'live2d_director_last_project_id';
+
+function loadStoredLastProjectId(): string | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredLastProjectId(projectId: string | null): void {
+  try {
+    if (projectId) {
+      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, projectId);
+    } else {
+      window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 function loadStoredVolume(): number {
   try {
@@ -143,6 +165,7 @@ export const App: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [directing, setDirecting] = useState<'local' | 'llm' | null>(null);
   const [recomputing, setRecomputing] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [lastRecomputeMs, setLastRecomputeMs] = useState<number | null>(null);
   const [audioCacheBust, setAudioCacheBust] = useState(1);
   const [toast, setToast] = useState<{ kind: 'info' | 'error' | 'ok'; text: string } | null>(null);
@@ -151,10 +174,25 @@ export const App: React.FC = () => {
   const wsRef = useRef<EventSocket | null>(null);
   const styleDebounceRef = useRef<number | null>(null);
   const scriptDebounceRef = useRef<number | null>(null);
+  const scriptTextDebounceRef = useRef<number | null>(null);
   const instructionDebounceRef = useRef<number | null>(null);
   const volumeDebounceRef = useRef<number | null>(null);
   const calibrationDebounceRef = useRef<number | null>(null);
   const previewDebounceRef = useRef<number | null>(null);
+  const latestScriptRef = useRef<PerformanceScript | null>(null);
+  const scriptRevRef = useRef<number>(0);
+  const scriptSaveInFlightRef = useRef<boolean>(false);
+  const queuedScriptSavesRef = useRef<
+    Map<string, { projectId: string; script: PerformanceScript; rev: number }>
+  >(new Map());
+  const pendingScriptRef = useRef<{
+    projectId: string;
+    script: PerformanceScript;
+    rev: number;
+  } | null>(null);
+  const pendingScriptTextRef = useRef<{ projectId: string; text: string } | null>(null);
+  const pendingInstructionRef = useRef<{ projectId: string; text: string } | null>(null);
+  const lastVtsConnectedKeyRef = useRef<string>('');
   const lastPlaybackSeqRef = useRef<number>(0);
   const pauseGuardUntilRef = useRef<number>(0);
   const playbackBusyRef = useRef<boolean>(false);
@@ -208,10 +246,188 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const drainScriptSaveQueue = useCallback(async () => {
+    if (scriptSaveInFlightRef.current) return;
+    scriptSaveInFlightRef.current = true;
+    try {
+      while (queuedScriptSavesRef.current.size > 0) {
+        const nextEntry = queuedScriptSavesRef.current.entries().next().value as
+          | [string, { projectId: string; script: PerformanceScript; rev: number }]
+          | undefined;
+        if (!nextEntry) break;
+        const [jobPid, job] = nextEntry;
+        queuedScriptSavesRef.current.delete(jobPid);
+        try {
+          const res = await api.updateScript(job.projectId, job.script);
+          setLastRecomputeMs(res.recompute_ms);
+          // 仅当本次响应仍为当前工程最新修订号且无更新排队快照时才同步 state，彻底杜绝旧响应回滚
+          if (
+            job.projectId === activeProjectIdRef.current &&
+            job.rev === scriptRevRef.current &&
+            !queuedScriptSavesRef.current.has(job.projectId)
+          ) {
+            latestScriptRef.current = res.script;
+            setProject((prev) =>
+              prev && prev.meta.project_id === job.projectId
+                ? { ...prev, script: res.script, motion_summary: res.motion_summary }
+                : prev,
+            );
+            setSaveStatus('saved');
+            setRecomputing(false);
+            void loadCurves(job.projectId);
+          }
+        } catch (err) {
+          if (
+            job.projectId === activeProjectIdRef.current &&
+            job.rev === scriptRevRef.current &&
+            !queuedScriptSavesRef.current.has(job.projectId)
+          ) {
+            setSaveStatus('error');
+            setRecomputing(false);
+            showToast(err instanceof Error ? err.message : '剧本自动保存失败', 'error');
+          }
+        }
+      }
+    } finally {
+      scriptSaveInFlightRef.current = false;
+    }
+  }, [loadCurves, showToast]);
+
+  const commitScriptSave = useCallback(
+    (pid: string, nextScript: PerformanceScript, rev: number) => {
+      if (
+        pendingScriptRef.current &&
+        pendingScriptRef.current.projectId === pid &&
+        pendingScriptRef.current.rev === rev
+      ) {
+        pendingScriptRef.current = null;
+      }
+      // 单在途串行合并队列：同一工程连续快速操作只保留最新快照，按严格单调顺序发出 PUT
+      queuedScriptSavesRef.current.set(pid, { projectId: pid, script: nextScript, rev });
+      if (pid === activeProjectIdRef.current) {
+        setRecomputing(true);
+        setSaveStatus('saving');
+      }
+      void drainScriptSaveQueue();
+    },
+    [drainScriptSaveQueue],
+  );
+
+  const flushPendingSaves = useCallback(
+    (useKeepalive = false) => {
+      if (scriptDebounceRef.current !== null) {
+        window.clearTimeout(scriptDebounceRef.current);
+        scriptDebounceRef.current = null;
+      }
+      const pendingScript = pendingScriptRef.current;
+      pendingScriptRef.current = null;
+
+      if (useKeepalive) {
+        const toSend = new Map(queuedScriptSavesRef.current);
+        queuedScriptSavesRef.current.clear();
+        if (pendingScript) {
+          const existing = toSend.get(pendingScript.projectId);
+          if (!existing || pendingScript.rev >= existing.rev) {
+            toSend.set(pendingScript.projectId, pendingScript);
+          }
+        }
+        for (const item of toSend.values()) {
+          try {
+            void fetch(`/api/projects/${item.projectId}/script`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(item.script),
+              keepalive: true,
+            });
+          } catch {
+            // ignore
+          }
+        }
+      } else if (pendingScript) {
+        commitScriptSave(pendingScript.projectId, pendingScript.script, pendingScript.rev);
+      }
+
+      if (scriptTextDebounceRef.current !== null) {
+        window.clearTimeout(scriptTextDebounceRef.current);
+        scriptTextDebounceRef.current = null;
+      }
+      const pendingText = pendingScriptTextRef.current;
+      if (pendingText) {
+        pendingScriptTextRef.current = null;
+        if (useKeepalive) {
+          try {
+            void fetch(`/api/projects/${pendingText.projectId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ script_text: pendingText.text }),
+              keepalive: true,
+            });
+          } catch {
+            // ignore
+          }
+        } else {
+          void api.updateProject(pendingText.projectId, { script_text: pendingText.text });
+        }
+      }
+
+      if (instructionDebounceRef.current !== null) {
+        window.clearTimeout(instructionDebounceRef.current);
+        instructionDebounceRef.current = null;
+      }
+      const pendingInstr = pendingInstructionRef.current;
+      if (pendingInstr) {
+        pendingInstructionRef.current = null;
+        if (useKeepalive) {
+          try {
+            void fetch(`/api/projects/${pendingInstr.projectId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ director_instruction: pendingInstr.text }),
+              keepalive: true,
+            });
+          } catch {
+            // ignore
+          }
+        } else {
+          void api.updateProject(pendingInstr.projectId, {
+            director_instruction: pendingInstr.text,
+          });
+        }
+      }
+    },
+    [commitScriptSave],
+  );
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      flushPendingSaves(true);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [flushPendingSaves]);
+
   const loadProject = useCallback(
     async (projectId: string) => {
+      // 切换工程前先把上一个工程尚未发出的防抖改动立即刷盘
+      if (activeProjectIdRef.current && activeProjectIdRef.current !== projectId) {
+        flushPendingSaves(false);
+      } else {
+        if (scriptTextDebounceRef.current !== null) {
+          window.clearTimeout(scriptTextDebounceRef.current);
+          scriptTextDebounceRef.current = null;
+          pendingScriptTextRef.current = null;
+        }
+        if (instructionDebounceRef.current !== null) {
+          window.clearTimeout(instructionDebounceRef.current);
+          instructionDebounceRef.current = null;
+          pendingInstructionRef.current = null;
+        }
+      }
       try {
         const state = await api.getProject(projectId);
+        scriptRevRef.current += 1;
+        latestScriptRef.current = state.script;
+        saveStoredLastProjectId(projectId);
         setProject(state);
         setActiveProjectId(projectId);
         setScriptText(state.meta.script_text);
@@ -220,6 +436,8 @@ export const App: React.FC = () => {
         setSeparateVocals(state.meta.separate_vocals);
         setActiveJob(state.active_job);
         setSelectedItems([]);
+        setRecomputing(false);
+        setSaveStatus(state.has_script ? 'saved' : 'idle');
         setPlayback((prev) => ({
           ...prev,
           project_id: projectId,
@@ -235,8 +453,34 @@ export const App: React.FC = () => {
         showToast(err instanceof Error ? err.message : '加载工程失败', 'error');
       }
     },
-    [loadCurves, showToast],
+    [flushPendingSaves, loadCurves, showToast],
   );
+
+  const syncVtsConnectedResources = useCallback((st: VTSConnectionStatus) => {
+    setVtsStatus(st);
+    const key = st.connected
+      ? `1:${st.model_info?.model_id ?? ''}:${st.model_info?.model_name ?? ''}`
+      : '0';
+    if (key === lastVtsConnectedKeyRef.current) return;
+    lastVtsConnectedKeyRef.current = key;
+    if (st.connected) {
+      void Promise.all([
+        api.getVtsCapabilities(false),
+        api.getBindingChecklist(),
+        api.getVtsCalibration(),
+        api.listVtsCalibrationPresets(),
+      ])
+        .then(([caps, cl, cal, calPresets]) => {
+          setVtsCapabilities(caps);
+          setChecklist(cl);
+          setCalibrationState(cal);
+          setCalibrationPresets(calPresets);
+        })
+        .catch(() => {
+          // ignore
+        });
+    }
+  }, []);
 
   // 初始化引导加载
   useEffect(() => {
@@ -258,6 +502,9 @@ export const App: React.FC = () => {
         setSystemCapabilities(health.capabilities);
         setConfig(cfg);
         setPresets(presetList);
+        lastVtsConnectedKeyRef.current = vtsSt.connected
+          ? `1:${vtsSt.model_info?.model_id ?? ''}:${vtsSt.model_info?.model_name ?? ''}`
+          : '0';
         setVtsStatus(vtsSt);
         setVtsCapabilities(caps);
         setChecklist(checkList);
@@ -266,7 +513,10 @@ export const App: React.FC = () => {
         applyPlaybackState(pb, { resetSeq: true });
         setProjects(projList);
         if (projList.length > 0) {
-          await loadProject(projList[0].project_id);
+          const lastProjectId = loadStoredLastProjectId();
+          const preferred =
+            (lastProjectId && projList.find((p) => p.project_id === lastProjectId)) || projList[0];
+          await loadProject(preferred.project_id);
         }
       } catch (err) {
         showToast(
@@ -285,10 +535,10 @@ export const App: React.FC = () => {
           vts_status?: VTSConnectionStatus;
           playback_state?: PlaybackState;
         };
-        if (data.vts_status) setVtsStatus(data.vts_status);
+        if (data.vts_status) syncVtsConnectedResources(data.vts_status);
         if (data.playback_state) applyPlaybackState(data.playback_state, { resetSeq: true });
       } else if (ev.type === 'vts_status') {
-        setVtsStatus(ev.data as unknown as VTSConnectionStatus);
+        syncVtsConnectedResources(ev.data as unknown as VTSConnectionStatus);
       } else if (ev.type === 'playback_state') {
         applyPlaybackState(ev.data as unknown as PlaybackState);
       } else if (ev.type === 'job_progress') {
@@ -310,7 +560,7 @@ export const App: React.FC = () => {
       socket.disconnect();
       wsRef.current = null;
     };
-  }, [loadProject, showToast]);
+  }, [applyPlaybackState, loadProject, showToast, syncVtsConnectedResources]);
 
   // 同步 HTML5 <audio> 音量与静音状态，并初始化同步后端音量
   useEffect(() => {
@@ -372,6 +622,7 @@ export const App: React.FC = () => {
     if (nextList.length > 0) {
       await loadProject(nextList[0].project_id);
     } else {
+      saveStoredLastProjectId(null);
       setActiveProjectId(null);
       setProject(null);
       setCurves(null);
@@ -411,6 +662,33 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleChangeScriptText = useCallback(
+    (nextVal: string) => {
+      setScriptText(nextVal);
+      if (!activeProjectId) return;
+      const pid = activeProjectId;
+      if (scriptTextDebounceRef.current !== null) {
+        window.clearTimeout(scriptTextDebounceRef.current);
+      }
+      pendingScriptTextRef.current = { projectId: pid, text: nextVal };
+      scriptTextDebounceRef.current = window.setTimeout(() => {
+        pendingScriptTextRef.current = null;
+        void api
+          .updateProject(pid, { script_text: nextVal })
+          .then((updated) => {
+            setProjects((prev) => prev.map((p) => (p.project_id === pid ? updated : p)));
+            setProject((prev) =>
+              prev && prev.meta.project_id === pid ? { ...prev, meta: updated } : prev,
+            );
+          })
+          .catch(() => {
+            // 静默容错，避免频繁打断文本输入
+          });
+      }, 300);
+    },
+    [activeProjectId],
+  );
+
   const handleChangeDirectorInstruction = useCallback(
     (nextVal: string) => {
       setDirectorInstruction(nextVal);
@@ -419,8 +697,20 @@ export const App: React.FC = () => {
       if (instructionDebounceRef.current !== null) {
         window.clearTimeout(instructionDebounceRef.current);
       }
+      pendingInstructionRef.current = { projectId: pid, text: nextVal };
       instructionDebounceRef.current = window.setTimeout(() => {
-        void api.updateProject(pid, { director_instruction: nextVal });
+        pendingInstructionRef.current = null;
+        void api
+          .updateProject(pid, { director_instruction: nextVal })
+          .then((updated) => {
+            setProjects((prev) => prev.map((p) => (p.project_id === pid ? updated : p)));
+            setProject((prev) =>
+              prev && prev.meta.project_id === pid ? { ...prev, meta: updated } : prev,
+            );
+          })
+          .catch(() => {
+            // 静默容错
+          });
       }, 300);
     },
     [activeProjectId],
@@ -436,6 +726,9 @@ export const App: React.FC = () => {
         undefined,
         directorInstruction,
       );
+      scriptRevRef.current += 1;
+      latestScriptRef.current = res.script;
+      setSaveStatus('saved');
       setProject((prev) =>
         prev
           ? {
@@ -464,66 +757,88 @@ export const App: React.FC = () => {
     }
   };
 
-  // 防抖更新剧本并重算 60fps 轨迹
+  // 统一版本化剧本保存管线：离散增删改立即落盘，连续拖拽/滑块防抖 150ms，彻底杜绝并发覆盖与旧响应回滚
   const handleUpdateScript = useCallback(
-    (nextScript: PerformanceScript) => {
-      if (!activeProjectId) return;
-      setProject((prev) => (prev ? { ...prev, script: nextScript } : prev));
+    (nextScript: PerformanceScript, options?: { immediate?: boolean }) => {
+      const pid = activeProjectIdRef.current;
+      if (!pid) return;
+      const rev = ++scriptRevRef.current;
+      latestScriptRef.current = nextScript;
+      setProject((prev) =>
+        prev && prev.meta.project_id === pid ? { ...prev, script: nextScript } : prev,
+      );
+      setSaveStatus('saving');
+
       if (scriptDebounceRef.current !== null) {
         window.clearTimeout(scriptDebounceRef.current);
+        scriptDebounceRef.current = null;
       }
-      const pid = activeProjectId;
-      scriptDebounceRef.current = window.setTimeout(() => {
-        setRecomputing(true);
-        void api
-          .updateScript(pid, nextScript)
-          .then((res) => {
-            setLastRecomputeMs(res.recompute_ms);
-            setProject((prev) =>
-              prev ? { ...prev, script: res.script, motion_summary: res.motion_summary } : prev,
-            );
-            return loadCurves(pid);
-          })
-          .catch((err) => {
-            showToast(err instanceof Error ? err.message : '剧本重算失败', 'error');
-          })
-          .finally(() => setRecomputing(false));
-      }, 180);
+
+      if (options?.immediate) {
+        pendingScriptRef.current = null;
+        commitScriptSave(pid, nextScript, rev);
+      } else {
+        pendingScriptRef.current = { projectId: pid, script: nextScript, rev };
+        scriptDebounceRef.current = window.setTimeout(() => {
+          scriptDebounceRef.current = null;
+          commitScriptSave(pid, nextScript, rev);
+        }, 150);
+      }
     },
-    [activeProjectId, loadCurves, showToast],
+    [commitScriptSave],
   );
 
-  // 防抖更新风格滑块并秒级重算 60fps 轨迹
+  // 风格滑块与预设切换统一基于 latestScriptRef.current 合并走 handleUpdateScript，杜绝与表情编辑竞态抢跑
   const handleStyleChange = useCallback(
-    (nextStyle: StyleControls) => {
-      if (!activeProjectId) return;
-      setProject((prev) =>
-        prev && prev.script
-          ? { ...prev, script: { ...prev.script, style: nextStyle } }
-          : prev,
-      );
+    (nextStyle: StyleControls, options?: { immediate?: boolean }) => {
+      const pid = activeProjectIdRef.current;
+      if (!pid) return;
+      const curScript = latestScriptRef.current;
+      if (curScript) {
+        handleUpdateScript({ ...curScript, style: nextStyle }, options);
+        return;
+      }
+      // 尚未生成剧本时的回退路径
+      const rev = ++scriptRevRef.current;
       if (styleDebounceRef.current !== null) {
         window.clearTimeout(styleDebounceRef.current);
+        styleDebounceRef.current = null;
       }
-      const pid = activeProjectId;
-      styleDebounceRef.current = window.setTimeout(() => {
+      setSaveStatus('saving');
+      const run = () => {
         setRecomputing(true);
         void api
           .updateStyle(pid, nextStyle)
           .then((res) => {
             setLastRecomputeMs(res.recompute_ms);
-            setProject((prev) =>
-              prev ? { ...prev, script: res.script, motion_summary: res.motion_summary } : prev,
-            );
-            return loadCurves(pid);
+            if (pid === activeProjectIdRef.current && rev === scriptRevRef.current) {
+              latestScriptRef.current = res.script;
+              setProject((prev) =>
+                prev && prev.meta.project_id === pid
+                  ? { ...prev, script: res.script, motion_summary: res.motion_summary }
+                  : prev,
+              );
+              setSaveStatus('saved');
+              setRecomputing(false);
+              return loadCurves(pid);
+            }
+            return undefined;
           })
           .catch((err) => {
-            showToast(err instanceof Error ? err.message : '轨迹重算失败', 'error');
-          })
-          .finally(() => setRecomputing(false));
-      }, 180);
+            if (pid === activeProjectIdRef.current && rev === scriptRevRef.current) {
+              setSaveStatus('error');
+              setRecomputing(false);
+              showToast(err instanceof Error ? err.message : '轨迹重算失败', 'error');
+            }
+          });
+      };
+      if (options?.immediate) {
+        run();
+      } else {
+        styleDebounceRef.current = window.setTimeout(run, 150);
+      }
     },
-    [activeProjectId, loadCurves, showToast],
+    [handleUpdateScript, loadCurves, showToast],
   );
 
   // 播放、Scrubbing、循环与延迟补偿（防并发连击、乐观停音、版本号防旧帧回滚）
@@ -602,7 +917,7 @@ export const App: React.FC = () => {
 
   const handleDeleteItems = useCallback(
     (items: SelectedTimelineItem[]) => {
-      const curScript = project?.script;
+      const curScript = latestScriptRef.current ?? project?.script;
       if (!curScript || items.length === 0) return;
       const emoIds = new Set(items.filter((i) => i.kind === 'emotion').map((i) => i.id));
       const gesIds = new Set(items.filter((i) => i.kind === 'gesture').map((i) => i.id));
@@ -610,15 +925,18 @@ export const App: React.FC = () => {
       const expIds = new Set(items.filter((i) => i.kind === 'expression').map((i) => i.id));
       const hkIds = new Set(items.filter((i) => i.kind === 'hotkey').map((i) => i.id));
 
-      handleUpdateScript({
-        ...curScript,
-        source: 'manual',
-        emotions: curScript.emotions.filter((e) => !emoIds.has(e.id)),
-        gestures: curScript.gestures.filter((g) => !gesIds.has(g.id)),
-        gaze: curScript.gaze.filter((g) => !gazIds.has(g.id)),
-        expressions: curScript.expressions.filter((e) => !expIds.has(e.id)),
-        hotkeys: curScript.hotkeys.filter((h) => !hkIds.has(h.id)),
-      });
+      handleUpdateScript(
+        {
+          ...curScript,
+          source: 'manual',
+          emotions: curScript.emotions.filter((e) => !emoIds.has(e.id)),
+          gestures: curScript.gestures.filter((g) => !gesIds.has(g.id)),
+          gaze: curScript.gaze.filter((g) => !gazIds.has(g.id)),
+          expressions: curScript.expressions.filter((e) => !expIds.has(e.id)),
+          hotkeys: curScript.hotkeys.filter((h) => !hkIds.has(h.id)),
+        },
+        { immediate: true },
+      );
       const removedKeys = new Set(items.map((i) => `${i.kind}:${i.id}`));
       setSelectedItems((prev) => prev.filter((i) => !removedKeys.has(`${i.kind}:${i.id}`)));
       showToast(items.length === 1 ? '已删除选中事件' : `已批量删除 ${items.length} 项事件`, 'info');
@@ -628,7 +946,7 @@ export const App: React.FC = () => {
 
   const handleShiftSelectedItems = useCallback(
     (deltaSec: number) => {
-      const curScript = project?.script;
+      const curScript = latestScriptRef.current ?? project?.script;
       if (!curScript || selectedItems.length === 0) return;
       const dur = Math.max(0.1, curScript.duration);
       const emoIds = new Set(selectedItems.filter((i) => i.kind === 'emotion').map((i) => i.id));
@@ -652,15 +970,18 @@ export const App: React.FC = () => {
         time: Number(Math.max(0, Math.min(dur, item.time + deltaSec)).toFixed(3)),
       });
 
-      handleUpdateScript({
-        ...curScript,
-        source: 'manual',
-        emotions: curScript.emotions.map((e) => (emoIds.has(e.id) ? shiftSpan(e) : e)),
-        gestures: curScript.gestures.map((g) => (gesIds.has(g.id) ? shiftSpan(g) : g)),
-        gaze: curScript.gaze.map((g) => (gazIds.has(g.id) ? shiftSpan(g) : g)),
-        expressions: curScript.expressions.map((e) => (expIds.has(e.id) ? shiftPoint(e) : e)),
-        hotkeys: curScript.hotkeys.map((h) => (hkIds.has(h.id) ? shiftPoint(h) : h)),
-      });
+      handleUpdateScript(
+        {
+          ...curScript,
+          source: 'manual',
+          emotions: curScript.emotions.map((e) => (emoIds.has(e.id) ? shiftSpan(e) : e)),
+          gestures: curScript.gestures.map((g) => (gesIds.has(g.id) ? shiftSpan(g) : g)),
+          gaze: curScript.gaze.map((g) => (gazIds.has(g.id) ? shiftSpan(g) : g)),
+          expressions: curScript.expressions.map((e) => (expIds.has(e.id) ? shiftPoint(e) : e)),
+          hotkeys: curScript.hotkeys.map((h) => (hkIds.has(h.id) ? shiftPoint(h) : h)),
+        },
+        { immediate: true },
+      );
     },
     [handleUpdateScript, project?.script, selectedItems],
   );
@@ -1002,12 +1323,19 @@ export const App: React.FC = () => {
 
   const handleApplyPreset = useCallback(
     (preset: StylePresetInfo) => {
-      const currentSeed = project?.script?.style.seed ?? project?.meta.default_seed ?? 42;
-      handleStyleChange({
-        ...preset.style,
-        preset: preset.base_preset || preset.style.preset,
-        seed: currentSeed,
-      });
+      const currentSeed =
+        latestScriptRef.current?.style.seed ??
+        project?.script?.style.seed ??
+        project?.meta.default_seed ??
+        42;
+      handleStyleChange(
+        {
+          ...preset.style,
+          preset: preset.base_preset || preset.style.preset,
+          seed: currentSeed,
+        },
+        { immediate: true },
+      );
       if (preset.director_instruction && preset.director_instruction.trim()) {
         handleChangeDirectorInstruction(preset.director_instruction);
       }
@@ -1110,6 +1438,7 @@ export const App: React.FC = () => {
         onSelectProject={(id) => void loadProject(id)}
         onCreateProject={handleCreateProject}
         onDeleteProject={handleDeleteProject}
+        saveStatus={saveStatus}
         vtsStatus={vtsStatus}
         onOpenVtsDrawer={() => setVtsDrawerOpen(true)}
         config={config}
@@ -1135,11 +1464,21 @@ export const App: React.FC = () => {
         <LeftSidebar
           project={project}
           scriptText={scriptText}
-          onChangeScriptText={setScriptText}
+          onChangeScriptText={handleChangeScriptText}
           onImportRecognizedScript={(recognized) => {
+            if (scriptTextDebounceRef.current !== null) {
+              window.clearTimeout(scriptTextDebounceRef.current);
+              scriptTextDebounceRef.current = null;
+            }
             setScriptText(recognized);
             if (activeProjectId) {
-              void api.updateProject(activeProjectId, { script_text: recognized });
+              const pid = activeProjectId;
+              void api.updateProject(pid, { script_text: recognized }).then((updated) => {
+                setProjects((prev) => prev.map((p) => (p.project_id === pid ? updated : p)));
+                setProject((prev) =>
+                  prev && prev.meta.project_id === pid ? { ...prev, meta: updated } : prev,
+                );
+              });
             }
             showToast('已将本地 ASR 识别文本导入台本编辑区，可随时插入表情标签', 'ok');
           }}
@@ -1149,14 +1488,26 @@ export const App: React.FC = () => {
           onChangeMode={(m) => {
             setMode(m);
             if (activeProjectId) {
-              void api.updateProject(activeProjectId, { mode: m });
+              const pid = activeProjectId;
+              void api.updateProject(pid, { mode: m }).then((updated) => {
+                setProjects((prev) => prev.map((p) => (p.project_id === pid ? updated : p)));
+                setProject((prev) =>
+                  prev && prev.meta.project_id === pid ? { ...prev, meta: updated } : prev,
+                );
+              });
             }
           }}
           separateVocals={separateVocals}
           onChangeSeparateVocals={(v) => {
             setSeparateVocals(v);
             if (activeProjectId) {
-              void api.updateProject(activeProjectId, { separate_vocals: v });
+              const pid = activeProjectId;
+              void api.updateProject(pid, { separate_vocals: v }).then((updated) => {
+                setProjects((prev) => prev.map((p) => (p.project_id === pid ? updated : p)));
+                setProject((prev) =>
+                  prev && prev.meta.project_id === pid ? { ...prev, meta: updated } : prev,
+                );
+              });
             }
           }}
           onUploadAudio={handleUploadAudio}

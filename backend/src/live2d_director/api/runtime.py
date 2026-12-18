@@ -81,6 +81,7 @@ from live2d_director.schemas import (
     PerformanceScript,
     PhonemeSegment,
     PhonemeType,
+    ProjectState,
     StyleControls,
     VTSConnectionStatus,
     VTSDriverMode,
@@ -504,6 +505,7 @@ class DirectorRuntime:
         self._use_asr = use_asr
 
         # 加载本地持久化配置覆盖
+        self._persisted_recording_mode: bool = False
         self._apply_persisted_config()
 
         # VTS 状态与连接实例
@@ -525,6 +527,10 @@ class DirectorRuntime:
         self._registered_custom_params: set[str] = set()
         self._active_calibration: ModelCalibration = self.store.get_calibration("default")
         self._vts_lock = asyncio.Lock()
+        self._auto_connect_task: asyncio.Task[Any] | None = None
+
+        # 每工程串行写锁（彻底杜绝剧本/风格并发保存互相覆盖）
+        self._project_locks: dict[str, asyncio.Lock] = {}
 
         # 异步任务注册表
         self._jobs: dict[str, JobProgress] = {}
@@ -543,6 +549,7 @@ class DirectorRuntime:
             av_offset_ms=self.settings.audio_offset_ms,
             volume=1.0,
             countdown_seconds=self.settings.countdown_seconds,
+            recording_mode=self._persisted_recording_mode,
         )
         self._sync_engine: Any | None = None
         SyncPlaybackEngine = _try_import_attr("live2d_director.sync.player", "SyncPlaybackEngine")
@@ -592,14 +599,22 @@ class DirectorRuntime:
                     updates[key] = value
         if updates:
             self.settings = self.settings.model_copy(update=updates)
+        if "recording_mode" in persisted:
+            self._persisted_recording_mode = bool(persisted["recording_mode"])
 
     def _persist_runtime_config(self) -> None:
+        recording_mode = (
+            bool(self._playback.recording_mode)
+            if hasattr(self, "_playback")
+            else bool(self._persisted_recording_mode)
+        )
         self.store.save_runtime_config(
             {
                 "vts_ws_url": self.settings.vts_ws_url,
                 "vts_default_mode": self.settings.vts_default_mode.value,
                 "audio_offset_ms": self.settings.audio_offset_ms,
                 "countdown_seconds": self.settings.countdown_seconds,
+                "recording_mode": recording_mode,
                 "llm_enabled": self.settings.llm_enabled,
                 "llm_api_key": self.settings.llm_api_key,
                 "llm_base_url": self.settings.llm_base_url,
@@ -905,12 +920,108 @@ class DirectorRuntime:
     async def shutdown(self) -> None:
         """应用退出时优雅释放后台任务、播放器与 VTS 连接。"""
         await self.stop_playback()
+        if self._auto_connect_task is not None and not self._auto_connect_task.done():
+            self._auto_connect_task.cancel()
+            try:
+                await self._auto_connect_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._auto_connect_task = None
         for task in list(self._job_tasks.values()):
             if not task.done():
                 task.cancel()
         if self._job_tasks:
             await asyncio.gather(*self._job_tasks.values(), return_exceptions=True)
         await self.disconnect_vts()
+
+    def _get_project_lock(self, project_id: str) -> asyncio.Lock:
+        """返回指定工程的串行协程锁，确保剧本/风格/编排落盘严格有序不互相覆盖。"""
+        lock = self._project_locks.get(project_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._project_locks[project_id] = lock
+        return lock
+
+    def _sync_track_events_with_script(
+        self,
+        project_id: str,
+        *,
+        script: PerformanceScript | None = None,
+        track: MotionTrack | None = None,
+    ) -> MotionTrack | None:
+        """若 motion_track 中的表情/热键事件与 script.json 脱节，自动以 script.json 为准自愈同步并落盘。"""
+        cur_script = script if script is not None else self.store.load_script(project_id)
+        cur_track = track if track is not None else self.store.load_motion_track(project_id)
+        if cur_script is None or cur_track is None:
+            return cur_track
+
+        expected_exprs = sorted(cur_script.expressions, key=lambda item: item.time)
+        expected_hks = sorted(cur_script.hotkeys, key=lambda item: item.time)
+        if cur_track.expression_events != expected_exprs or cur_track.hotkey_events != expected_hks:
+            logger.info(
+                "检测到工程 %s 的 motion_track 表情/热键与 script.json 不一致"
+                "（expr %d vs %d, hk %d vs %d），已自动以 script.json 为准自愈同步",
+                project_id,
+                len(cur_track.expression_events),
+                len(expected_exprs),
+                len(cur_track.hotkey_events),
+                len(expected_hks),
+            )
+            healed = cur_track.model_copy(
+                update={
+                    "expression_events": list(expected_exprs),
+                    "hotkey_events": list(expected_hks),
+                }
+            )
+            self.store.save_motion_track(project_id, healed)
+            if self._playback.project_id == project_id:
+                self._playback_track = healed
+            return healed
+        return cur_track
+
+    def get_project_state(self, project_id: str) -> ProjectState | None:
+        """读取工程完整聚合态，并在 script 与 motion_track 表情/热键脱节时自动自愈。"""
+        active_job = self.get_project_active_job(project_id)
+        state = self.store.get_project_state(project_id, active_job=active_job)
+        if state is None:
+            return None
+        if state.has_script and state.has_motion and state.script is not None:
+            healed = self._sync_track_events_with_script(project_id, script=state.script)
+            if healed is not None:
+                state = state.model_copy(update={"motion_summary": summarize_motion_track(healed)})
+        return state
+
+    async def auto_connect_vts_if_token_exists(self, timeout_sec: float = 3.5) -> bool:
+        """启动时若本地已有 VTS 授权令牌，尝试单次轻量自动连接；VTS 未运行时静默跳过不报错。"""
+        token_path = self.settings.resolved_token_path
+        if self._vts_status.connected or not token_path.exists():
+            return False
+        try:
+            status = await asyncio.wait_for(self.connect_vts(), timeout=timeout_sec)
+            if status.connected:
+                logger.info(
+                    "启动自动重连 VTS 成功（模型：%s）",
+                    status.model_info.model_name if status.model_info else "未知",
+                )
+                return True
+        except (TimeoutError, asyncio.CancelledError):
+            logger.debug("启动自动连接 VTS 超时或已取消，静默跳过")
+        except Exception as exc:
+            logger.debug("启动自动连接 VTS 失败（静默跳过）: %s", exc)
+
+        # VTS 未启动时保持干净未连接态，不向前端展示误导性红字错误
+        if not self._vts_status.connected and self._vts_status.last_error:
+            self._vts_status = self._vts_status.model_copy(update={"last_error": None})
+            await self.hub.broadcast("vts_status", self._vts_status.model_dump(mode="json"))
+        return False
+
+    def schedule_auto_connect_vts(self) -> None:
+        """非阻塞调度一次启动自动重连 VTS（仅当本地存在 vts_token.json 时触发）。"""
+        if not self.settings.resolved_token_path.exists():
+            return
+        if self._auto_connect_task is not None and not self._auto_connect_task.done():
+            return
+        self._auto_connect_task = asyncio.create_task(self.auto_connect_vts_if_token_exists())
 
     # ------------------------------------------------------------------
     # VTS 连接、双模式参数注册与单项测试脉冲
@@ -1002,6 +1113,15 @@ class DirectorRuntime:
                     model_info=self._vts_capabilities.model_info,
                     last_error=None,
                 )
+                # 确认已加载真实模型的持久化校准档案，并在空闲态立即推流一帧使重启恢复的校准可见
+                active_model_id = self._resolve_active_model_id()
+                self._active_calibration = self.store.get_calibration(active_model_id)
+                if self._vts_mapper is not None:
+                    set_cal = getattr(self._vts_mapper, "set_calibration", None)
+                    if callable(set_cal):
+                        set_cal(self._active_calibration)
+                if self._playback.state not in ("playing", "countdown"):
+                    await self._inject_motion_frame(MotionFrame.neutral())
             except Exception as exc:
                 await self._disconnect_vts_unlocked()
                 self._vts_status = VTSConnectionStatus(
@@ -1092,7 +1212,7 @@ class DirectorRuntime:
 
     def _resolve_active_model_id(self) -> str:
         info = self._vts_capabilities.model_info
-        if self._vts_status.connected and info.model_loaded and info.model_id.strip():
+        if self._vts_client is not None and info.model_loaded and info.model_id.strip():
             return info.model_id.strip()
         return "default"
 
@@ -1135,10 +1255,14 @@ class DirectorRuntime:
         model_id = self._resolve_active_model_id()
         cal = self.store.get_calibration(model_id)
         self._active_calibration = cal
+        if self._vts_mapper is not None:
+            set_cal = getattr(self._vts_mapper, "set_calibration", None)
+            if callable(set_cal):
+                set_cal(cal)
         info = self._vts_capabilities.model_info
         model_name = (
             info.model_name
-            if (self._vts_status.connected and info.model_loaded and info.model_name)
+            if (self._vts_client is not None and info.model_loaded and info.model_name)
             else "默认校准档案"
         )
         return CalibrationStateResponse(
@@ -1244,7 +1368,7 @@ class DirectorRuntime:
 
     def _resolve_active_model_name(self) -> str:
         info = self._vts_capabilities.model_info
-        if self._vts_status.connected and info.model_loaded and info.model_name.strip():
+        if self._vts_client is not None and info.model_loaded and info.model_name.strip():
             return info.model_name.strip()
         return "默认模型"
 
@@ -2233,6 +2357,22 @@ class DirectorRuntime:
         preset: str | None = None,
         user_instruction: str | None = None,
     ) -> ScriptUpdateResponse:
+        async with self._get_project_lock(project_id):
+            return await self._generate_script_unlocked(
+                project_id,
+                mode=mode,
+                preset=preset,
+                user_instruction=user_instruction,
+            )
+
+    async def _generate_script_unlocked(
+        self,
+        project_id: str,
+        *,
+        mode: Literal["local", "llm", "hybrid"] = "local",
+        preset: str | None = None,
+        user_instruction: str | None = None,
+    ) -> ScriptUpdateResponse:
         meta = self.store.get_project_meta(project_id)
         if meta is None:
             raise KeyError(f"工程不存在: {project_id}")
@@ -2308,6 +2448,8 @@ class DirectorRuntime:
         self.store.save_script(project_id, script)
         track = await asyncio.to_thread(self._synthesize_motion, analysis, script)
         self.store.save_motion_track(project_id, track)
+        if self._playback.project_id == project_id:
+            self._playback_track = track
         recompute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         return ScriptUpdateResponse(
@@ -2559,6 +2701,12 @@ class DirectorRuntime:
     async def update_script_and_recompute(
         self, project_id: str, script: PerformanceScript
     ) -> ScriptUpdateResponse:
+        async with self._get_project_lock(project_id):
+            return await self._update_script_and_recompute_unlocked(project_id, script)
+
+    async def _update_script_and_recompute_unlocked(
+        self, project_id: str, script: PerformanceScript
+    ) -> ScriptUpdateResponse:
         meta = self.store.get_project_meta(project_id)
         if meta is None:
             raise KeyError(f"工程不存在: {project_id}")
@@ -2567,6 +2715,7 @@ class DirectorRuntime:
             raise ValueError("工程尚未完成音频分析，无法重算 60fps 轨迹")
 
         t0 = time.perf_counter()
+        old_script = self.store.load_script(project_id)
         normalized_script = script.model_copy(
             update={
                 "duration": analysis.duration,
@@ -2577,9 +2726,36 @@ class DirectorRuntime:
                 "hotkeys": sorted(script.hotkeys, key=lambda item: item.time),
             }
         )
+
+        # 纯表情/热键/摘要改动且物理运动输入未变时，走零重算快路径瞬间同步落盘
+        motion_unchanged = (
+            old_script is not None
+            and old_script.mode == normalized_script.mode
+            and abs(old_script.duration - normalized_script.duration) < 1e-2
+            and old_script.style == normalized_script.style
+            and sorted(old_script.emotions, key=lambda item: item.start) == normalized_script.emotions
+            and sorted(old_script.gestures, key=lambda item: item.start) == normalized_script.gestures
+            and sorted(old_script.gaze, key=lambda item: item.start) == normalized_script.gaze
+        )
+
         self.store.save_script(project_id, normalized_script)
-        track = await asyncio.to_thread(self._synthesize_motion, analysis, normalized_script)
-        self.store.save_motion_track(project_id, track)
+
+        track: MotionTrack | None = None
+        if motion_unchanged:
+            existing_track = self.store.load_motion_track(project_id)
+            if existing_track is not None and len(existing_track.frames) > 0:
+                track = existing_track.model_copy(
+                    update={
+                        "expression_events": list(normalized_script.expressions),
+                        "hotkey_events": list(normalized_script.hotkeys),
+                    }
+                )
+                self.store.save_motion_track(project_id, track)
+
+        if track is None:
+            track = await asyncio.to_thread(self._synthesize_motion, analysis, normalized_script)
+            self.store.save_motion_track(project_id, track)
+
         # 若当前播放器正加载该工程，实时刷新内存轨迹
         if self._playback.project_id == project_id:
             self._playback_track = track
@@ -2593,13 +2769,16 @@ class DirectorRuntime:
     async def update_style_and_recompute(
         self, project_id: str, style: StyleControls
     ) -> ScriptUpdateResponse:
-        script = self.store.load_script(project_id)
-        if script is None:
-            # 还没有剧本时先自动生成，再覆写 style
-            resp = await self.generate_script(project_id, mode="local", preset=style.preset)
-            script = resp.script
-        updated = script.model_copy(update={"style": style})
-        return await self.update_script_and_recompute(project_id, updated)
+        async with self._get_project_lock(project_id):
+            script = self.store.load_script(project_id)
+            if script is None:
+                # 还没有剧本时先自动生成，再覆写 style
+                resp = await self._generate_script_unlocked(
+                    project_id, mode="local", preset=style.preset
+                )
+                script = resp.script
+            updated = script.model_copy(update={"style": style})
+            return await self._update_script_and_recompute_unlocked(project_id, updated)
 
     def _synthesize_motion(
         self, analysis: AudioAnalysisResult, script: PerformanceScript
@@ -2814,6 +2993,9 @@ class DirectorRuntime:
             track = self.store.load_motion_track(req.project_id)
             if track is None:
                 raise ValueError("当前工程尚未生成 60fps 动作轨迹，请先完成音频分析或导演编排")
+            synced_track = self._sync_track_events_with_script(req.project_id, track=track)
+            if synced_track is not None:
+                track = synced_track
 
             await self._cancel_playback_task_unlocked()
 
@@ -2974,8 +3156,12 @@ class DirectorRuntime:
                 updates["loop_end"] = req.loop_end
             if req.countdown_seconds is not None:
                 updates["countdown_seconds"] = req.countdown_seconds
+                self.settings = self.settings.model_copy(
+                    update={"countdown_seconds": req.countdown_seconds}
+                )
             if req.recording_mode is not None:
                 updates["recording_mode"] = req.recording_mode
+                self._persisted_recording_mode = bool(req.recording_mode)
             if req.clock_mode is not None:
                 updates["clock_mode"] = req.clock_mode
 

@@ -45,8 +45,8 @@ interface RightInspectorProps {
   onClearSelection: () => void;
   onDeleteItems: (items: SelectedTimelineItem[]) => void;
   onShiftSelectedItems: (deltaSec: number) => void;
-  onUpdateScript: (next: PerformanceScript) => void;
-  onStyleChange: (nextStyle: StyleControls) => void;
+  onUpdateScript: (next: PerformanceScript, options?: { immediate?: boolean }) => void;
+  onStyleChange: (nextStyle: StyleControls, options?: { immediate?: boolean }) => void;
   onApplyPreset: (preset: StylePresetInfo) => void;
   onSaveCustomPreset: (payload: {
     name: string;
@@ -283,21 +283,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     if (selectedItem.kind === 'emotion') {
       const span = script.emotions.find((e) => e.id === selectedItem.id);
       if (!span) return null;
-      const update = (patch: Partial<typeof span>) => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          emotions: script.emotions.map((item) =>
-            item.id === span.id ? { ...item, ...patch } : item,
-          ),
-        });
+      const update = (patch: Partial<typeof span>, immediate = false) => {
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            emotions: script.emotions.map((item) =>
+              item.id === span.id ? { ...item, ...patch } : item,
+            ),
+          },
+          { immediate },
+        );
       };
       const remove = () => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          emotions: script.emotions.filter((item) => item.id !== span.id),
-        });
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            emotions: script.emotions.filter((item) => item.id !== span.id),
+          },
+          { immediate: true },
+        );
         onClearSelection();
       };
 
@@ -345,7 +351,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <span className="text-studio-muted">情绪类型</span>
             <select
               value={span.emotion}
-              onChange={(e) => update({ emotion: e.target.value as EmotionLabel })}
+              onChange={(e) => update({ emotion: e.target.value as EmotionLabel }, true)}
               className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
             >
               {(Object.keys(EMOTION_META) as EmotionLabel[]).map((key) => (
@@ -386,21 +392,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     if (selectedItem.kind === 'gesture') {
       const ev = script.gestures.find((g) => g.id === selectedItem.id);
       if (!ev) return null;
-      const update = (patch: Partial<typeof ev>) => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          gestures: script.gestures.map((item) =>
-            item.id === ev.id ? { ...item, ...patch } : item,
-          ),
-        });
+      const update = (patch: Partial<typeof ev>, immediate = false) => {
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            gestures: script.gestures.map((item) =>
+              item.id === ev.id ? { ...item, ...patch } : item,
+            ),
+          },
+          { immediate },
+        );
       };
       const remove = () => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          gestures: script.gestures.filter((item) => item.id !== ev.id),
-        });
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            gestures: script.gestures.filter((item) => item.id !== ev.id),
+          },
+          { immediate: true },
+        );
         onClearSelection();
       };
 
@@ -446,7 +458,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <span className="text-studio-muted">动作语义意图</span>
             <select
               value={ev.intent}
-              onChange={(e) => update({ intent: e.target.value as GestureIntent })}
+              onChange={(e) => update({ intent: e.target.value as GestureIntent }, true)}
               className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
             >
               {(Object.keys(GESTURE_LABELS) as GestureIntent[]).map((key) => (
@@ -493,19 +505,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     if (selectedItem.kind === 'gaze') {
       const ev = script.gaze.find((g) => g.id === selectedItem.id);
       if (!ev) return null;
-      const update = (patch: Partial<typeof ev>) => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          gaze: script.gaze.map((item) => (item.id === ev.id ? { ...item, ...patch } : item)),
-        });
+      const update = (patch: Partial<typeof ev>, immediate = false) => {
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            gaze: script.gaze.map((item) => (item.id === ev.id ? { ...item, ...patch } : item)),
+          },
+          { immediate },
+        );
       };
       const remove = () => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          gaze: script.gaze.filter((item) => item.id !== ev.id),
-        });
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            gaze: script.gaze.filter((item) => item.id !== ev.id),
+          },
+          { immediate: true },
+        );
         onClearSelection();
       };
 
@@ -551,7 +569,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <span className="text-studio-muted">视线目标方位</span>
             <select
               value={ev.target}
-              onChange={(e) => update({ target: e.target.value as GazeTarget })}
+              onChange={(e) => update({ target: e.target.value as GazeTarget }, true)}
               className="mt-0.5 w-full rounded border border-studio-border bg-[#090d15] px-2 py-1.5 text-slate-100"
             >
               {(Object.keys(GAZE_LABELS) as GazeTarget[]).map((key) => (
@@ -584,21 +602,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       const ev = script.expressions.find((ex) => ex.id === selectedItem.id);
       if (!ev) return null;
       const availableExprs = capabilities?.expressions ?? [];
-      const update = (patch: Partial<typeof ev>) => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          expressions: script.expressions.map((item) =>
-            item.id === ev.id ? { ...item, ...patch } : item,
-          ),
-        });
+      const update = (patch: Partial<typeof ev>, immediate = true) => {
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            expressions: script.expressions.map((item) =>
+              item.id === ev.id ? { ...item, ...patch } : item,
+            ),
+          },
+          { immediate },
+        );
       };
       const remove = () => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          expressions: script.expressions.filter((item) => item.id !== ev.id),
-        });
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            expressions: script.expressions.filter((item) => item.id !== ev.id),
+          },
+          { immediate: true },
+        );
         onClearSelection();
       };
 
@@ -685,21 +709,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       const ev = script.hotkeys.find((hk) => hk.id === selectedItem.id);
       if (!ev) return null;
       const availableHotkeys = capabilities?.hotkeys ?? [];
-      const update = (patch: Partial<typeof ev>) => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          hotkeys: script.hotkeys.map((item) =>
-            item.id === ev.id ? { ...item, ...patch } : item,
-          ),
-        });
+      const update = (patch: Partial<typeof ev>, immediate = true) => {
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            hotkeys: script.hotkeys.map((item) =>
+              item.id === ev.id ? { ...item, ...patch } : item,
+            ),
+          },
+          { immediate },
+        );
       };
       const remove = () => {
-        onUpdateScript({
-          ...script,
-          source: 'manual',
-          hotkeys: script.hotkeys.filter((item) => item.id !== ev.id),
-        });
+        onUpdateScript(
+          {
+            ...script,
+            source: 'manual',
+            hotkeys: script.hotkeys.filter((item) => item.id !== ev.id),
+          },
+          { immediate: true },
+        );
         onClearSelection();
       };
 
@@ -1012,10 +1042,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     type="button"
                     onClick={() => {
                       const nextSeed = Math.floor(Math.random() * 900000) + 100000;
-                      onStyleChange({
-                        ...style,
-                        seed: nextSeed,
-                      });
+                      onStyleChange(
+                        {
+                          ...style,
+                          seed: nextSeed,
+                        },
+                        { immediate: true },
+                      );
                     }}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/15 px-2.5 py-1.5 text-xs font-medium text-fuchsia-100 hover:bg-fuchsia-500/25 transition"
                     title="像真人重录多条 Take 一样切换随机种子，生成新的微动作与基准漂移变体"

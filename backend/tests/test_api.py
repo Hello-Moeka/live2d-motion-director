@@ -20,6 +20,7 @@ from live2d_director.schemas import (
     EmotionLabel,
     EmotionSpan,
     ExpressionEvent,
+    HotkeyEvent,
     ParameterRangeOverride,
     StyleControls,
 )
@@ -1007,3 +1008,305 @@ async def test_playback_state_seq_monotonic_and_pause_anti_rollback(tmp_path: Pa
     assert st_pause2.state_seq > pause_seq
 
     await runtime.stop_playback()
+
+
+@pytest.mark.asyncio
+async def test_restart_persists_model_calibration_and_recording_mode(tmp_path: Path) -> None:
+    """回归验证重启后端后：模型专属校准在 connect_vts 时正确加载进 mapper 并首帧推流，且 recording_mode 恢复。"""
+    from live2d_director.api.models import PlaybackSettingsRequest
+
+    settings = AppSettings(
+        data_dir=tmp_path / "data",
+        vts_token_path=tmp_path / "data" / "vts_token.json",
+    )
+    settings.ensure_directories()
+
+    model_id = "avatar-restart-99"
+    async with MockVTSServer(
+        host="127.0.0.1",
+        port=0,
+        model_id=model_id,
+        model_name="RestartModel",
+    ) as mock_vts:
+        # 1. 第一个 Runtime 实例：连接 VTS，保存该模型的非默认校准与录制倒计时模式
+        runtime1 = DirectorRuntime(settings=settings, use_asr=False)
+        st1 = await runtime1.connect_vts(ws_url=mock_vts.url)
+        assert st1.connected is True
+
+        cal1 = runtime1.get_vts_calibration().calibration
+        assert cal1.model_id == model_id
+        tuned_cal = cal1.model_copy(
+            update={
+                "visual_center": cal1.visual_center.model_copy(
+                    update={"gaze_x": 0.14, "gaze_y": -0.22}
+                ),
+                "overrides": {
+                    "MouthOpen": ParameterRangeOverride(
+                        param_id="MouthOpen",
+                        enabled=True,
+                        out_min=0.04,
+                        out_max=0.72,
+                    )
+                },
+            }
+        )
+        await runtime1.update_vts_calibration(tuned_cal)
+
+        pb_updated = await runtime1.update_playback_settings(
+            PlaybackSettingsRequest(recording_mode=True, countdown_seconds=4.0)
+        )
+        assert pb_updated.recording_mode is True
+        assert pb_updated.countdown_seconds == pytest.approx(4.0)
+
+        await runtime1.disconnect_vts()
+
+        # 2. 模拟后端重启：用同一 data_dir 构造全新 DirectorRuntime
+        runtime2 = DirectorRuntime(settings=settings, use_asr=False)
+        restored_pb = runtime2.get_playback_state()
+        assert restored_pb.recording_mode is True
+        assert restored_pb.countdown_seconds == pytest.approx(4.0)
+
+        # 3. 重连同一 VTS 模型：mapper 必须直接加载该 model_id 的持久化校准（绝不落回 default），并立即推流首帧生效
+        mock_vts.injected_frames.clear()
+        st2 = await runtime2.connect_vts(ws_url=mock_vts.url)
+        assert st2.connected is True
+        assert runtime2._vts_mapper is not None
+        active_cal = runtime2._vts_mapper.calibration
+        assert active_cal.model_id == model_id
+        assert active_cal.visual_center.gaze_x == pytest.approx(0.14)
+        assert active_cal.visual_center.gaze_y == pytest.approx(-0.22)
+        assert "MouthOpen" in active_cal.overrides
+        assert active_cal.overrides["MouthOpen"].out_min == pytest.approx(0.04)
+        assert active_cal.overrides["MouthOpen"].out_max == pytest.approx(0.72)
+
+        assert len(mock_vts.injected_frames) >= 1
+        last_vals = mock_vts.injected_frames[-1].values
+        assert abs(last_vals["EyeLeftY"] - (-0.22)) < 0.05
+        assert abs(last_vals["MouthOpen"] - 0.04) < 0.02
+
+        await runtime2.disconnect_vts()
+
+
+async def _prepare_analyzed_project(runtime: DirectorRuntime, name: str = "表达式测试") -> str:
+    """辅助函数：创建工程、上传音频并等待离线分析+基线编排完成。"""
+    meta = runtime.store.create_project(name=name, mode="singing")
+    runtime.store.save_audio(meta.project_id, "demo.wav", _make_wav_bytes(1.4))
+    job = await runtime.start_analyze_job(meta.project_id)
+    for _ in range(120):
+        cur = runtime.get_job(job.job_id)
+        if cur is not None and cur.status.value == "completed":
+            return meta.project_id
+        await asyncio.sleep(0.03)
+    raise AssertionError("分析任务未在超时时间内完成")
+
+
+@pytest.mark.asyncio
+async def test_expression_hotkey_fast_path_skips_motion_recompute_and_syncs_track(
+    tmp_path: Path,
+) -> None:
+    """验证仅增删改表情/热键时走零重算快路径，保留帧数据并精确同步磁盘与内存 motion_track。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    pid = await _prepare_analyzed_project(runtime, "表情快路径测试")
+
+    orig_track = runtime.store.load_motion_track(pid)
+    orig_script = runtime.store.load_script(pid)
+    assert orig_track is not None and orig_script is not None
+    orig_frame_count = len(orig_track.frames)
+    assert orig_frame_count > 0
+
+    # 模拟当前播放器已加载该工程轨迹
+    runtime._playback = runtime._playback.model_copy(update={"project_id": pid})
+    runtime._playback_track = orig_track
+
+    synth_calls = 0
+    real_synth = runtime._synthesize_motion
+
+    def spy_synth(analysis, script):
+        nonlocal synth_calls
+        synth_calls += 1
+        return real_synth(analysis, script)
+
+    runtime._synthesize_motion = spy_synth  # type: ignore[method-assign]
+
+    # 1. 仅新增 2 条表情 + 1 条热键 -> 必须走快路径（不重算物理帧）
+    new_exprs = [
+        ExpressionEvent(id="exp_a", time=0.2, expression="smile.exp3.json", active=True),
+        ExpressionEvent(id="exp_b", time=0.8, expression="blush.exp3.json", active=True),
+    ]
+    new_hks = [HotkeyEvent(id="hk_a", time=0.5, hotkey_id="hk_wave", label="挥手")]
+    edited = orig_script.model_copy(update={"expressions": new_exprs, "hotkeys": new_hks})
+    res1 = await runtime.update_script_and_recompute(pid, edited)
+    assert synth_calls == 0
+    assert len(res1.script.expressions) == 2
+    assert len(res1.script.hotkeys) == 1
+
+    disk_track = runtime.store.load_motion_track(pid)
+    assert disk_track is not None
+    assert len(disk_track.frames) == orig_frame_count
+    assert [e.id for e in disk_track.expression_events] == ["exp_a", "exp_b"]
+    assert [h.id for h in disk_track.hotkey_events] == ["hk_a"]
+    assert runtime._playback_track is not None
+    assert [e.id for e in runtime._playback_track.expression_events] == ["exp_a", "exp_b"]
+
+    # 2. 删除 1 条表情 -> 仍走快路径，且精确同步
+    edited2 = res1.script.model_copy(update={"expressions": [new_exprs[0]]})
+    await runtime.update_script_and_recompute(pid, edited2)
+    assert synth_calls == 0
+    disk_track2 = runtime.store.load_motion_track(pid)
+    assert disk_track2 is not None
+    assert [e.id for e in disk_track2.expression_events] == ["exp_a"]
+
+    # 3. 修改 style.energy -> 必须触发真实 60fps 重算
+    edited3 = edited2.model_copy(
+        update={"style": edited2.style.model_copy(update={"energy": 1.25})}
+    )
+    await runtime.update_script_and_recompute(pid, edited3)
+    assert synth_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_script_and_style_updates_preserve_expressions_and_hotkeys(
+    tmp_path: Path,
+) -> None:
+    """验证并发执行表情/热键保存与风格滑块更新时，每工程串行锁确保零丢失、零错位。"""
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    pid = await _prepare_analyzed_project(runtime, "并发锁防丢失测试")
+
+    base_script = runtime.store.load_script(pid)
+    assert base_script is not None
+
+    # 注入微小延迟以放大并发竞争，验证每工程锁严格串行化
+    real_synth = runtime._synthesize_motion
+
+    def slow_synth(analysis, script):
+        time.sleep(0.05)
+        return real_synth(analysis, script)
+
+    runtime._synthesize_motion = slow_synth  # type: ignore[method-assign]
+
+    target_exprs = [
+        ExpressionEvent(id="exp_keep_1", time=0.15, expression="smile.exp3.json", active=True),
+        ExpressionEvent(id="exp_keep_2", time=0.75, expression="blush.exp3.json", active=True),
+    ]
+    target_hks = [HotkeyEvent(id="hk_keep_1", time=0.45, hotkey_id="hk_wave", label="挥手")]
+
+    script_with_keys = base_script.model_copy(
+        update={"expressions": target_exprs, "hotkeys": target_hks}
+    )
+    style_next = base_script.style.model_copy(update={"energy": 1.15, "amplitude": 1.3})
+
+    # 先发起包含新表情/热键的保存，再并发紧跟风格更新：串行锁下风格更新必读到新表情并完整保留
+    t1 = asyncio.create_task(runtime.update_script_and_recompute(pid, script_with_keys))
+    await asyncio.sleep(0.005)
+    t2 = asyncio.create_task(runtime.update_style_and_recompute(pid, style_next))
+    await asyncio.gather(t1, t2)
+
+    final_script = runtime.store.load_script(pid)
+    final_track = runtime.store.load_motion_track(pid)
+    assert final_script is not None and final_track is not None
+    assert final_script.style.energy == pytest.approx(1.15)
+    assert [e.id for e in final_script.expressions] == ["exp_keep_1", "exp_keep_2"]
+    assert [h.id for h in final_script.hotkeys] == ["hk_keep_1"]
+    assert [e.id for e in final_track.expression_events] == ["exp_keep_1", "exp_keep_2"]
+    assert [h.id for h in final_track.hotkey_events] == ["hk_keep_1"]
+
+
+@pytest.mark.asyncio
+async def test_stale_motion_track_expressions_self_heal_on_load_and_play(tmp_path: Path) -> None:
+    """验证 script.json 与 motion_track.json 表情/热键脱节时，加载工程与启动播放均可自动自愈。"""
+    from live2d_director.api.models import PlaybackPlayRequest
+
+    app = _make_test_app(tmp_path)
+    runtime = app.state.runtime
+    pid = await _prepare_analyzed_project(runtime, "脱节自愈测试")
+
+    script = runtime.store.load_script(pid)
+    track = runtime.store.load_motion_track(pid)
+    assert script is not None and track is not None
+
+    truth_expr = ExpressionEvent(id="exp_truth", time=0.3, expression="smile.exp3.json", active=True)
+    stale_expr = ExpressionEvent(id="exp_stale", time=0.6, expression="祈祷.exp3.json", active=True)
+    truth_hk = HotkeyEvent(id="hk_truth", time=0.9, hotkey_id="hk_wave", label="挥手")
+
+    # 制造磁盘脱节：script 只有 1 条真实表情 + 1 条热键，而 motion_track 多出旧的「祈祷.exp3.json」且缺热键
+    runtime.store.save_script(
+        pid, script.model_copy(update={"expressions": [truth_expr], "hotkeys": [truth_hk]})
+    )
+    runtime.store.save_motion_track(
+        pid, track.model_copy(update={"expression_events": [truth_expr, stale_expr], "hotkey_events": []})
+    )
+
+    # 1. get_project_state 加载时自动自愈
+    state = runtime.get_project_state(pid)
+    assert state is not None
+    healed_disk = runtime.store.load_motion_track(pid)
+    assert healed_disk is not None
+    assert [e.id for e in healed_disk.expression_events] == ["exp_truth"]
+    assert [h.id for h in healed_disk.hotkey_events] == ["hk_truth"]
+
+    # 2. 再次制造脱节并调用 play()，验证播放加载前也会自动自愈
+    runtime.store.save_motion_track(
+        pid, track.model_copy(update={"expression_events": [stale_expr], "hotkey_events": []})
+    )
+    await runtime.play(PlaybackPlayRequest(project_id=pid, start_time=0.0))
+    assert runtime._playback_track is not None
+    assert [e.id for e in runtime._playback_track.expression_events] == ["exp_truth"]
+    assert [h.id for h in runtime._playback_track.hotkey_events] == ["hk_truth"]
+    await runtime.stop_playback()
+
+
+@pytest.mark.asyncio
+async def test_startup_auto_connect_vts_when_token_exists_and_silent_when_offline(
+    tmp_path: Path,
+) -> None:
+    """验证启动自动重连 VTS：存在 token 且 VTS 在线时自动连接恢复校准；VTS 未开时静默跳过且无红字报错。"""
+    token_path = tmp_path / "data" / "vts_token.json"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text('{"token": "cached-token"}', encoding="utf-8")
+
+    # 场景 A：VTS 在线 -> 自动重连并加载模型能力与已保存校准
+    async with MockVTSServer(
+        host="127.0.0.1",
+        port=0,
+        model_id="auto-conn-model",
+        model_name="AutoRabbit",
+    ) as mock_vts:
+        settings_online = AppSettings(
+            data_dir=tmp_path / "data",
+            vts_token_path=token_path,
+            vts_ws_url=mock_vts.url,
+        )
+        settings_online.ensure_directories()
+        rt_seed = DirectorRuntime(settings=settings_online, use_asr=False)
+        base_cal = rt_seed.store.get_calibration("auto-conn-model")
+        rt_seed.store.save_calibration(
+            base_cal.model_copy(
+                update={
+                    "visual_center": base_cal.visual_center.model_copy(update={"gaze_x": -0.18})
+                }
+            )
+        )
+
+        rt_online = DirectorRuntime(settings=settings_online, use_asr=False)
+        connected = await rt_online.auto_connect_vts_if_token_exists(timeout_sec=3.0)
+        assert connected is True
+        assert rt_online.get_vts_status().connected is True
+        assert rt_online._vts_mapper is not None
+        assert rt_online._vts_mapper.calibration.model_id == "auto-conn-model"
+        assert rt_online._vts_mapper.calibration.visual_center.gaze_x == pytest.approx(-0.18)
+        await rt_online.disconnect_vts()
+
+    # 场景 B：VTS 未开（不可达端口）-> 静默返回 False，不抛错且不遗留 last_error
+    settings_offline = AppSettings(
+        data_dir=tmp_path / "data_off",
+        vts_token_path=token_path,
+        vts_ws_url="ws://127.0.0.1:19876",
+    )
+    settings_offline.ensure_directories()
+    rt_offline = DirectorRuntime(settings=settings_offline, use_asr=False)
+    connected_off = await rt_offline.auto_connect_vts_if_token_exists(timeout_sec=1.5)
+    assert connected_off is False
+    assert rt_offline.get_vts_status().connected is False
+    assert rt_offline.get_vts_status().last_error is None

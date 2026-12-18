@@ -1,9 +1,12 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
+  Check,
   Circle,
   Cpu,
   Download,
   FolderPlus,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -32,6 +35,7 @@ interface TopBarProps {
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, mode: AudioMode) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
+  saveStatus: 'idle' | 'saving' | 'saved' | 'error';
   vtsStatus: VTSConnectionStatus;
   onOpenVtsDrawer: () => void;
   config: PublicConfig | null;
@@ -58,6 +62,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectProject,
   onCreateProject,
   onDeleteProject,
+  saveStatus,
   vtsStatus,
   onOpenVtsDrawer,
   config,
@@ -156,6 +161,36 @@ export const TopBar: React.FC<TopBarProps> = ({
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
+            )}
+
+            {activeProjectId && saveStatus !== 'idle' && (
+              <span
+                className={`hidden md:inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                  saveStatus === 'saving'
+                    ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                    : saveStatus === 'error'
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                      : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-200'
+                }`}
+                title="所有表情、热键、情绪、动作与参数改动都会自动写入本地工程文件"
+              >
+                {saveStatus === 'saving' ? (
+                  <>
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <span>保存中…</span>
+                  </>
+                ) : saveStatus === 'error' ? (
+                  <>
+                    <AlertCircle className="h-2.5 w-2.5" />
+                    <span>保存失败</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="h-2.5 w-2.5" />
+                    <span>已自动保存</span>
+                  </>
+                )}
+              </span>
             )}
           </div>
         </div>

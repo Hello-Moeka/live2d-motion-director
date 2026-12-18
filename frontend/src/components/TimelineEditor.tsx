@@ -49,7 +49,7 @@ interface TimelineEditorProps {
   onDeleteItems: (items: SelectedTimelineItem[]) => void;
   toolMode: 'pointer' | 'marquee';
   onChangeToolMode: (mode: 'pointer' | 'marquee') => void;
-  onUpdateScript: (next: PerformanceScript) => void;
+  onUpdateScript: (next: PerformanceScript, options?: { immediate?: boolean }) => void;
   onSeek: (timeSec: number) => void;
   onUpdateLoop: (loopStart: number, loopEnd: number, enableLoop?: boolean) => void;
 }
@@ -193,6 +193,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const curvesCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<DragOperation | null>(null);
+  const dragMutatedScriptRef = useRef(false);
   const scriptRef = useRef(script);
   scriptRef.current = script;
   const pxPerSecRef = useRef(pxPerSec);
@@ -626,6 +627,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         const snapMap = new Map<string, GroupSnapshotItem>();
         for (const s of op.items) snapMap.set(`${s.kind}:${s.id}`, s);
 
+        dragMutatedScriptRef.current = true;
         onUpdateScript({
           ...curScript,
           source: 'manual',
@@ -691,6 +693,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         const roundedStart = Number(nextStart.toFixed(3));
         const roundedEnd = Number(nextEnd.toFixed(3));
 
+        dragMutatedScriptRef.current = true;
         if (op.kind === 'emotion') {
           onUpdateScript({
             ...curScript,
@@ -718,6 +721,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         }
       } else if (op.kind === 'expression' || op.kind === 'hotkey') {
         const nextTime = Number(Math.max(0, Math.min(duration, op.origTime + rawDt)).toFixed(3));
+        dragMutatedScriptRef.current = true;
         if (op.kind === 'expression') {
           onUpdateScript({
             ...curScript,
@@ -741,6 +745,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const handleUp = () => {
       if (dragRef.current?.kind === 'marquee') {
         setMarqueeBox(null);
+      }
+      if (dragMutatedScriptRef.current && scriptRef.current) {
+        dragMutatedScriptRef.current = false;
+        onUpdateScript(scriptRef.current, { immediate: true });
       }
       dragRef.current = null;
     };
@@ -915,20 +923,23 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     });
   };
 
-  // 在指定时间新增各类事件
+  // 在指定时间新增各类事件（离散操作：0ms 立即落盘）
   const addEmotionAt = (timeSec: number, emotion: EmotionLabel = 'happy') => {
     if (!script) return;
     const start = Number(Math.max(0, Math.min(duration - 0.3, timeSec)).toFixed(2));
     const end = Number(Math.min(duration, start + 1.5).toFixed(2));
     const id = uid('emo');
-    onUpdateScript({
-      ...script,
-      source: 'manual',
-      emotions: [
-        ...script.emotions,
-        { id, start, end, emotion, intensity: 0.8, reason: '手动添加' },
-      ],
-    });
+    onUpdateScript(
+      {
+        ...script,
+        source: 'manual',
+        emotions: [
+          ...script.emotions,
+          { id, start, end, emotion, intensity: 0.8, reason: '手动添加' },
+        ],
+      },
+      { immediate: true },
+    );
     onSelectItems([{ kind: 'emotion', id }]);
   };
 
@@ -937,14 +948,17 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const start = Number(Math.max(0, Math.min(duration - 0.25, timeSec)).toFixed(2));
     const end = Number(Math.min(duration, start + 1.0).toFixed(2));
     const id = uid('ges');
-    onUpdateScript({
-      ...script,
-      source: 'manual',
-      gestures: [
-        ...script.gestures,
-        { id, start, end, intent, intensity: 0.8, direction: 0, note: '手动添加' },
-      ],
-    });
+    onUpdateScript(
+      {
+        ...script,
+        source: 'manual',
+        gestures: [
+          ...script.gestures,
+          { id, start, end, intent, intensity: 0.8, direction: 0, note: '手动添加' },
+        ],
+      },
+      { immediate: true },
+    );
     onSelectItems([{ kind: 'gesture', id }]);
   };
 
@@ -953,11 +967,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const start = Number(Math.max(0, Math.min(duration - 0.25, timeSec)).toFixed(2));
     const end = Number(Math.min(duration, start + 1.2).toFixed(2));
     const id = uid('gaz');
-    onUpdateScript({
-      ...script,
-      source: 'manual',
-      gaze: [...script.gaze, { id, start, end, target: 'up_right', strength: 0.85 }],
-    });
+    onUpdateScript(
+      {
+        ...script,
+        source: 'manual',
+        gaze: [...script.gaze, { id, start, end, target: 'up_right', strength: 0.85 }],
+      },
+      { immediate: true },
+    );
     onSelectItems([{ kind: 'gaze', id }]);
   };
 
@@ -966,14 +983,17 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const t = Number(Math.max(0, Math.min(duration, timeSec)).toFixed(2));
     const defaultExpr = capabilities?.expressions?.[0]?.file || 'smile.exp3.json';
     const id = uid('exp');
-    onUpdateScript({
-      ...script,
-      source: 'manual',
-      expressions: [
-        ...script.expressions,
-        { id, time: t, expression: defaultExpr, active: true, fade_time: 0.25 },
-      ],
-    });
+    onUpdateScript(
+      {
+        ...script,
+        source: 'manual',
+        expressions: [
+          ...script.expressions,
+          { id, time: t, expression: defaultExpr, active: true, fade_time: 0.25 },
+        ],
+      },
+      { immediate: true },
+    );
     onSelectItems([{ kind: 'expression', id }]);
   };
 
@@ -982,19 +1002,22 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const t = Number(Math.max(0, Math.min(duration, timeSec)).toFixed(2));
     const firstHk = capabilities?.hotkeys?.[0];
     const id = uid('hk');
-    onUpdateScript({
-      ...script,
-      source: 'manual',
-      hotkeys: [
-        ...script.hotkeys,
-        {
-          id,
-          time: t,
-          hotkey_id: firstHk?.hotkey_id || 'hk_custom',
-          label: firstHk?.name || '模型热键',
-        },
-      ],
-    });
+    onUpdateScript(
+      {
+        ...script,
+        source: 'manual',
+        hotkeys: [
+          ...script.hotkeys,
+          {
+            id,
+            time: t,
+            hotkey_id: firstHk?.hotkey_id || 'hk_custom',
+            label: firstHk?.name || '模型热键',
+          },
+        ],
+      },
+      { immediate: true },
+    );
     onSelectItems([{ kind: 'hotkey', id }]);
   };
 
@@ -1007,11 +1030,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const len = Math.max(0.2, orig.end - orig.start);
       const start = Number(Math.max(0, Math.min(duration - len, targetT)).toFixed(2));
       const id = uid('emo');
-      onUpdateScript({
-        ...script,
-        source: 'manual',
-        emotions: [...script.emotions, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
-      });
+      onUpdateScript(
+        {
+          ...script,
+          source: 'manual',
+          emotions: [...script.emotions, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
+        },
+        { immediate: true },
+      );
       onSelectItems([{ kind: 'emotion', id }]);
     } else if (item.kind === 'gesture') {
       const orig = script.gestures.find((x) => x.id === item.id);
@@ -1019,11 +1045,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const len = Math.max(0.2, orig.end - orig.start);
       const start = Number(Math.max(0, Math.min(duration - len, targetT)).toFixed(2));
       const id = uid('ges');
-      onUpdateScript({
-        ...script,
-        source: 'manual',
-        gestures: [...script.gestures, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
-      });
+      onUpdateScript(
+        {
+          ...script,
+          source: 'manual',
+          gestures: [...script.gestures, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
+        },
+        { immediate: true },
+      );
       onSelectItems([{ kind: 'gesture', id }]);
     } else if (item.kind === 'gaze') {
       const orig = script.gaze.find((x) => x.id === item.id);
@@ -1031,31 +1060,40 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const len = Math.max(0.2, orig.end - orig.start);
       const start = Number(Math.max(0, Math.min(duration - len, targetT)).toFixed(2));
       const id = uid('gaz');
-      onUpdateScript({
-        ...script,
-        source: 'manual',
-        gaze: [...script.gaze, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
-      });
+      onUpdateScript(
+        {
+          ...script,
+          source: 'manual',
+          gaze: [...script.gaze, { ...orig, id, start, end: Number((start + len).toFixed(2)) }],
+        },
+        { immediate: true },
+      );
       onSelectItems([{ kind: 'gaze', id }]);
     } else if (item.kind === 'expression') {
       const orig = script.expressions.find((x) => x.id === item.id);
       if (!orig) return;
       const id = uid('exp');
-      onUpdateScript({
-        ...script,
-        source: 'manual',
-        expressions: [...script.expressions, { ...orig, id, time: Number(targetT.toFixed(2)) }],
-      });
+      onUpdateScript(
+        {
+          ...script,
+          source: 'manual',
+          expressions: [...script.expressions, { ...orig, id, time: Number(targetT.toFixed(2)) }],
+        },
+        { immediate: true },
+      );
       onSelectItems([{ kind: 'expression', id }]);
     } else if (item.kind === 'hotkey') {
       const orig = script.hotkeys.find((x) => x.id === item.id);
       if (!orig) return;
       const id = uid('hk');
-      onUpdateScript({
-        ...script,
-        source: 'manual',
-        hotkeys: [...script.hotkeys, { ...orig, id, time: Number(targetT.toFixed(2)) }],
-      });
+      onUpdateScript(
+        {
+          ...script,
+          source: 'manual',
+          hotkeys: [...script.hotkeys, { ...orig, id, time: Number(targetT.toFixed(2)) }],
+        },
+        { immediate: true },
+      );
       onSelectItems([{ kind: 'hotkey', id }]);
     }
   };
@@ -1063,13 +1101,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const handleClearTrack = (track: 'emotion' | 'gesture_gaze' | 'expression_hotkey') => {
     if (!script) return;
     if (track === 'emotion') {
-      onUpdateScript({ ...script, source: 'manual', emotions: [] });
+      onUpdateScript({ ...script, source: 'manual', emotions: [] }, { immediate: true });
       onSelectItems(selectedItems.filter((i) => i.kind !== 'emotion'));
     } else if (track === 'gesture_gaze') {
-      onUpdateScript({ ...script, source: 'manual', gestures: [], gaze: [] });
+      onUpdateScript({ ...script, source: 'manual', gestures: [], gaze: [] }, { immediate: true });
       onSelectItems(selectedItems.filter((i) => i.kind !== 'gesture' && i.kind !== 'gaze'));
     } else {
-      onUpdateScript({ ...script, source: 'manual', expressions: [], hotkeys: [] });
+      onUpdateScript({ ...script, source: 'manual', expressions: [], hotkeys: [] }, { immediate: true });
       onSelectItems(selectedItems.filter((i) => i.kind !== 'expression' && i.kind !== 'hotkey'));
     }
   };
